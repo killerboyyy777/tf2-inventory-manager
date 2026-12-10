@@ -70,9 +70,11 @@ the CDN URLs. Quality colours are built in, so the backpack looks the same eithe
   Haunted teal, Decorated white, Collector's red, and so on. Filtered-out slots dim completely,
   border included.
 - **New/unplaced items.** Items the GC reports at position 0 (the client's "unacknowledged"
-  state) are shown in a **NEW / UNPLACED** strip instead of being dropped. Like the game's
-  item-pickup panel, nothing is auto-placed; **PLACE IN BAG** explicitly moves one into the
-  first free slot, with confirmation and a refresh check.
+  state) are shown in a **NEW / UNPLACED** strip instead of being dropped. By default the app
+  automatically places all of them into the first free slots on startup (backup first, then
+  a fresh-cache verification) — this deliberately goes beyond the game client, which waits
+  for the player to accept the pickup panel. Set `TF2SORTER_NO_AUTO_PLACE=1` to keep the
+  client's behavior; **PLACE IN BAG** in the strip then moves items one at a time.
 - **Backups.** Every apply writes `backups/layout-<unix>.txt` first; `undo` puts it back.
 - **Scale.** 4,000 items / 80 pages (the current cap), with the bag growing as the window does.
 
@@ -85,6 +87,11 @@ result is checked against a fresh backpack refresh and shown as a before/after d
 - **Use item** — the generic consumable path: Gift-Wrapped Stuffed Stockings, Backpack Expanders,
   and other tools that the GC handles through `CMsgUseItem`.
 - **Unbox** — supply a key ID and a case ID. A key ID of `0` sends the keyless-case form.
+- **Crafting.** Right-click a backpack item for its action menu, or use the crafting presets
+  in ACTIONS: smelt 2 same-class weapons to Scrap (recipe 3), combine 3 Scrap to Reclaimed
+  (4), 3 Reclaimed to Refined (5), fabricate a hat from 3 Refined (6) or 4 Refined + a class
+  token (10). **AUTO REFINED** converts as many craftable weapons as possible through all
+  three metal tiers, tier by tier with a refresh and verification after each.
 - **Craft** (wildcard recipe `-2` by default), **trade-up**, **delete**, **gift wrap**,
   **deliver gift**, **unwrap gift**, **name item** (consumes a name tag), **remove name**,
   **paint**, **remove attribute**, **set style**, **apply strange part**, **apply

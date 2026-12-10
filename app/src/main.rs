@@ -11,6 +11,7 @@
 mod actions;
 mod backup;
 mod community;
+mod crafting;
 mod editor;
 mod gc;
 mod icons;
@@ -840,6 +841,23 @@ fn cmd_run_action(action: actions::Action, apply: bool) -> Result<()> {
 
 /// Diagnostic: list items the GC reports as unplaced (position 0). The backpack
 /// grid used to drop these entirely, which made new items look absent.
+/// Same automatic placement the GUI performs on startup, exposed for verification.
+fn cmd_place_new() -> Result<()> {
+    let mut session = open_session()?;
+    let moves = Session::placement_moves(&session.inv);
+    println!("{} new item(s) awaiting placement", moves.len());
+    if moves.is_empty() {
+        return Ok(());
+    }
+    let backup = backup::save(std::path::Path::new(BACKUP_DIR), &session.inv)?;
+    println!("backup: {}", backup.display());
+    match Session::auto_place_new(&mut session)? {
+        Some(text) => println!("{text}"),
+        None => println!("nothing to place"),
+    }
+    Ok(())
+}
+
 fn cmd_unplaced() -> Result<()> {
     let mut session = open_session()?;
     let plan = pipeline::build(&mut session)?;
@@ -1056,6 +1074,7 @@ fn run() -> Result<()> {
         }
         "usable" => cmd_usable(),
         "unplaced" => cmd_unplaced(),
+        "place-new" => cmd_place_new(),
         "use" | "expand" | "stocking" => {
             let id: u64 = args
                 .get(1)

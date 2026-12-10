@@ -19,6 +19,8 @@ pub enum Command {
     Apply(BTreeMap<u32, u64>),
     /// A GC item action. Runs on the worker thread, which owns the session.
     DoAction(crate::actions::Action),
+    /// Convert craftable weapons into as much Refined Metal as possible.
+    AutoCraft,
 }
 
 pub struct UiMsg {
@@ -223,6 +225,18 @@ fn worker(tx: Sender<UiMsg>, rx: Receiver<Command>) {
     };
 
     let mut pending_log: Option<String> = None;
+    // User preference: new items are placed automatically instead of waiting for an
+    // explicit acknowledgement. The game client does not do this, but the app does.
+    if std::env::var_os("TF2SORTER_NO_AUTO_PLACE").is_none() {
+        if let Ok(path) = crate::backup::save(std::path::Path::new("backups"), &session.inv) {
+            eprintln!("[auto-place] backup: {}", path.display());
+        }
+        match crate::session::Session::auto_place_new(&mut session) {
+            Ok(Some(text)) => pending_log = Some(text),
+            Ok(None) => {}
+            Err(e) => pending_log = Some(format!("auto-place failed: {e:#}")),
+        }
+    }
     let mut applied = false;
     let mut epoch: u64 = 0;
     // Reload/action handlers already send their own fresh plan. Without this flag the
@@ -276,10 +290,33 @@ fn worker(tx: Sender<UiMsg>, rx: Receiver<Command>) {
                     Command::Reload => {
                         match pipeline::build(&mut session) {
                             Ok(fresh) => {
-                                let n = fresh.items.len();
+                                let mut fresh = fresh;
+                                let mut log = format!("reloaded {} item(s)", fresh.items.len());
+                                // A retry on Reload is useful when the first auto-place
+                                // was rejected by a busy GC.
+                                if std::env::var_os("TF2SORTER_NO_AUTO_PLACE").is_none() {
+                                    let _ = crate::backup::save(
+                                        std::path::Path::new("backups"),
+                                        &session.inv,
+                                    );
+                                    match crate::session::Session::auto_place_new(&mut session) {
+                                        Ok(Some(text)) => {
+                                            log.push('\n');
+                                            log.push_str(&text);
+                                            if let Ok(updated) = pipeline::build(&mut session) {
+                                                fresh = updated;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            log.push('\n');
+                                            log.push_str(&format!("auto-place failed: {e:#}"));
+                                        }
+                                        Ok(None) => {}
+                                    }
+                                }
                                 let _ = tx.send(UiMsg {
                                     plan: Some(fresh),
-                                    log: Some(format!("reloaded {n} item(s)")),
+                                    log: Some(log),
                                     error: None,
                                     reloaded: true,
                                     applied: false,
@@ -329,6 +366,50 @@ fn worker(tx: Sender<UiMsg>, rx: Receiver<Command>) {
                                     plan: None,
                                     log: None,
                                     error: Some(format!("action failed: {e:#}")),
+                                    reloaded: false,
+                                    applied: false,
+                                    action_report: None,
+                                    actioned: true,
+                                    epoch,
+                                });
+                            }
+                        }
+                        skip_next_plan = true;
+                    }
+                    Command::AutoCraft => {
+                        // Crafting consumes items and produces new IDs, so each tier is
+                        // refreshed before the next one. The final diff is the evidence.
+                        let before = session.inv.clone();
+                        let names = act::name_map(&plan);
+                        match crate::crafting::execute_auto_refined(&mut session, &plan) {
+                            Ok((log, crafted)) => {
+                                let after = session.inv.clone();
+                                let report = crate::crafting::report(
+                                    "AUTO CRAFT METAL",
+                                    &log,
+                                    &before,
+                                    &after,
+                                    &names,
+                                );
+                                let text = format!("{crafted} craft(s) sent\n{log}");
+                                let fresh = pipeline::build(&mut session);
+                                let error = fresh.as_ref().err().map(|e| format!("refresh failed: {e:#}"));
+                                let _ = tx.send(UiMsg {
+                                    plan: fresh.ok(),
+                                    log: Some(text),
+                                    error,
+                                    reloaded: false,
+                                    applied: false,
+                                    action_report: Some(report),
+                                    actioned: true,
+                                    epoch,
+                                });
+                            }
+                            Err(e) => {
+                                let _ = tx.send(UiMsg {
+                                    plan: None,
+                                    log: None,
+                                    error: Some(format!("auto-craft failed: {e:#}")),
                                     reloaded: false,
                                     applied: false,
                                     action_report: None,
@@ -700,6 +781,8 @@ struct App {
     /// The action the user has reviewed and is about to send. Nothing reaches the GC
     /// until the second click in the confirmation panel.
     pending_action: Option<crate::actions::Action>,
+    /// Confirmation gate for the destructive auto-craft batch.
+    pending_auto: bool,
     action_busy: bool,
     action_report: Option<crate::actions::ActionReport>,
     action_log: Vec<String>,
@@ -764,6 +847,7 @@ impl App {
             show_settings: std::env::var("TF2SORTER_SETTINGS").is_ok(),
             show_actions: false,
             pending_action: None,
+            pending_auto: false,
             action_busy: false,
             action_report: None,
             action_log: Vec::new(),
@@ -800,6 +884,16 @@ impl App {
 
     /// Call just before sending a worker command. The worker echoes the same sequence
     /// in its reply, so unrelated plan messages cannot re-enable a busy button.
+    fn selected_ids(&self) -> Vec<u64> {
+        let mut ids: Vec<u64> = self
+            .editor
+            .as_ref()
+            .map(|e| e.selection.iter().copied().collect())
+            .unwrap_or_default();
+        ids.sort_unstable();
+        ids
+    }
+
     fn mark_command_sent(&mut self) {
         self.sent_epoch += 1;
         self.awaiting_seq = Some(self.sent_epoch);
@@ -2704,8 +2798,9 @@ impl App {
                     });
                 }
 
-                if let Some(pending) = self.pending_action.clone() {
-                    self.actions_confirm(ui, &pending);
+                let pending = self.pending_action.clone();
+                if self.pending_auto || pending.is_some() {
+                    self.actions_confirm(ui, pending.as_ref());
                 } else {
                     self.actions_form(ui);
                 }
@@ -2810,9 +2905,93 @@ impl App {
         if !self.form_error.is_empty() {
             ui.colored_label(egui::Color32::from_rgb(255, 110, 110), &self.form_error);
         }
+
+        ui.separator();
+        ui.heading("CRAFTING");
+        let sel = self.selected_ids();
+        ui.label(
+            egui::RichText::new(format!(
+                "{} item(s) selected in the backpack (click items to select)",
+                sel.len()
+            ))
+            .size(11.0)
+            .weak(),
+        );
+        ui.horizontal_wrapped(|ui| {
+            let presets = [
+                ("SMELT 2 weapons -> Scrap", crate::crafting::RECIPE_SCRAP, 2usize),
+                ("COMBINE 3 Scrap -> Reclaimed", crate::crafting::RECIPE_RECLAIMED, 3),
+                ("COMBINE 3 Reclaimed -> Refined", crate::crafting::RECIPE_REFINED, 3),
+                ("HAT: 3 Refined", crate::crafting::RECIPE_HAT, 3),
+                ("CLASS HAT: 4 Refined + token", crate::crafting::RECIPE_HAT_TOKEN, 5),
+            ];
+            for (label, recipe, needed) in presets {
+                if ui.button(label).clicked() {
+                    if sel.len() == needed {
+                        self.pending_action = Some(act::Action::Craft {
+                            items: sel.clone(),
+                            recipe,
+                        });
+                        self.form_error.clear();
+                    } else {
+                        self.form_error = format!("select exactly {needed} items first");
+                    }
+                }
+            }
+        });
+        if ui.button("AUTO REFINED (all craftable weapons)").clicked() {
+            self.pending_auto = true;
+            self.form_error.clear();
+        }
+        ui.label(
+            egui::RichText::new(
+                "Auto pairs same-class weapons into Scrap, then upgrades 3:1 to Reclaimed and Refined. It consumes the selected items; confirmation shows the plan first.",
+            )
+            .size(11.0)
+            .weak(),
+        );
     }
 
-    fn actions_confirm(&mut self, ui: &mut egui::Ui, pending: &act::Action) {
+    fn actions_confirm(&mut self, ui: &mut egui::Ui, pending: Option<&act::Action>) {
+        if pending.is_none() && self.pending_auto {
+            let lines: Vec<String> = self
+                .plan
+                .as_ref()
+                .map(crate::crafting::preview)
+                .unwrap_or_default();
+            ui.heading("CONFIRM: AUTO REFINE METAL");
+            for line in lines {
+                ui.label(line);
+            }
+            ui.label(
+                egui::RichText::new(
+                    "This consumes craftable weapons and metal in several irreversible steps. Each tier is verified against a fresh backpack refresh.",
+                )
+                .size(11.0)
+                .color(egui::Color32::from_rgb(255, 120, 90)),
+            );
+            ui.horizontal(|ui| {
+                if !self.action_busy
+                    && ui
+                        .button(egui::RichText::new("YES, AUTO CRAFT").strong())
+                        .clicked()
+                {
+                    self.mark_command_sent();
+                    if self.tx.send(Command::AutoCraft).is_ok() {
+                        self.action_busy = true;
+                        self.pending_auto = false;
+                        self.log = "crafting metal...".into();
+                    } else {
+                        self.form_error = "no GC worker (demo mode: nothing was sent)".into();
+                    }
+                }
+                if ui.button("CANCEL").clicked() {
+                    self.pending_auto = false;
+                }
+            });
+            return;
+        }
+        let Some(pending) = pending else { return };
         let names = self.plan.as_ref().map(act::name_map).unwrap_or_default();
         ui.heading(format!("CONFIRM: {}", pending.verb()));
         ui.label(pending.describe(&names));
@@ -2854,7 +3033,7 @@ impl App {
                 .clicked()
             {
                 self.mark_command_sent();
-                if self.tx.send(Command::DoAction(pending.clone())).is_ok() {
+                if self.tx.send(Command::DoAction((*pending).clone())).is_ok() {
                     self.action_busy = true;
                     self.pending_action = None;
                     self.log = "sending item action to the GC...".into();
@@ -3525,6 +3704,42 @@ impl App {
                             }
                         }
                     }
+
+                    // Right-click behaves like the in-game backpack: a per-item action
+                    // menu instead of forcing the user through the separate ACTIONS panel.
+                    resp.context_menu(|ui| {
+                        if let Some(it) = item {
+                            ui.label(egui::RichText::new(&it.name).strong());
+                            ui.separator();
+                            for suggestion in act::suggestions_for_item(it) {
+                                if ui.button(suggestion.label()).clicked() {
+                                    let usable = act::UsableItem {
+                                        id: it.id,
+                                        name: it.name.clone(),
+                                        defindex: it.defindex,
+                                        suggestions: vec![suggestion],
+                                    };
+                                    self.apply_suggestion(&usable, suggestion);
+                                    self.show_actions = true;
+                                }
+                            }
+                            if it.craftable == Some(true) && it.kind == Kind::Weapon
+                                && ui.button("CRAFT -> SCRAP (select 2)").clicked()
+                            {
+                                self.pending_action = Some(act::Action::Craft {
+                                    items: vec![it.id],
+                                    recipe: crate::crafting::RECIPE_SCRAP,
+                                });
+                                self.form_error = "select one more weapon in the backpack".into();
+                                self.show_actions = true;
+                            }
+                        }
+                        ui.separator();
+                        if ui.button("AUTO REFINED ALL").clicked() {
+                            self.pending_auto = true;
+                            self.show_actions = true;
+                        }
+                    });
 
                     if let Some(it) = item {
                         resp.on_hover_ui(|ui| {

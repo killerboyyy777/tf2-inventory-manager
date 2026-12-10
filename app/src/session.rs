@@ -211,6 +211,56 @@ impl Session {
         )
     }
 
+    /// Items at position 0 (Valve's "unacknowledged" state) paired with the first free
+    /// 1-based slots. Kept pure so the placement rule can be tested without a GC.
+    pub fn placement_moves(inv: &Inventory) -> Vec<Move> {
+        let new_items: Vec<u64> = inv
+            .items
+            .iter()
+            .filter(|i| i.position == 0)
+            .map(|i| i.id)
+            .collect();
+        let free = inv.free_slots();
+        new_items
+            .into_iter()
+            .zip(free)
+            .map(|(item, to)| Move { item, to })
+            .collect()
+    }
+
+    /// Automatically give every new item the first free slot, then refresh and verify.
+    /// This is an opt-in deviation from the game client, which waits for an explicit
+    /// acknowledgement in its pickup panel.
+    pub fn auto_place_new(&mut self) -> Result<Option<String>> {
+        let moves = Self::placement_moves(&self.inv);
+        if moves.is_empty() {
+            return Ok(None);
+        }
+        let n = moves.len();
+        self.move_many(&moves)?;
+        self.refresh(Duration::from_secs(25))?;
+        let failed: Vec<u64> = moves
+            .iter()
+            .filter(|m| {
+                self.inv
+                    .find(m.item)
+                    .map_or(true, |item| item.position != m.to)
+            })
+            .map(|m| m.item)
+            .collect();
+        let summary = if failed.is_empty() {
+            format!("AUTO-PLACED {n} NEW ITEM(S) INTO FREE SLOTS — VERIFIED")
+        } else {
+            format!(
+                "AUTO-PLACED {}/{} NEW ITEM(S); GC did not confirm: {:?}",
+                n - failed.len(),
+                n,
+                failed
+            )
+        };
+        Ok(Some(summary))
+    }
+
     /// Ask for a fresh cache and apply it. This is the only trustworthy verification.
     pub fn refresh(&mut self, timeout: Duration) -> Result<()> {
         self.saw_cache = false;
@@ -316,4 +366,39 @@ impl Session {
 #[allow(dead_code)]
 pub fn is_proto_type(type_id: u32) -> bool {
     type_id & PROTO_MASK != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: u64, position: u32) -> crate::inventory::Item {
+        crate::inventory::Item {
+            id,
+            position,
+            inventory: if position == 0 { 0 } else { 0x8000_0000 | position },
+            def_index: 1,
+            quality: 6,
+            level: 1,
+            quantity: 1,
+            flags: 0,
+            origin: 0,
+            in_use: false,
+            style: 0,
+            custom_name: String::new(),
+            custom_desc: String::new(),
+            attributes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn new_items_get_the_first_free_slots() {
+        let mut inv = Inventory::default();
+        inv.slots = 5;
+        inv.items = vec![item(1, 2), item(2, 0), item(3, 0), item(4, 4)];
+        let moves = Session::placement_moves(&inv);
+        assert_eq!(moves.len(), 2);
+        assert_eq!(moves[0], Move { item: 2, to: 1 });
+        assert_eq!(moves[1], Move { item: 3, to: 3 });
+    }
 }

@@ -392,10 +392,10 @@ pub struct UsableItem {
 /// Guess what an item can do from its name and kind. This is deliberately a *suggestion*:
 /// the user always confirms the exact action, and nothing is inferred from an untrusted
 /// schema download without an explicit click.
-pub fn usable_items(plan: &Plan) -> Vec<UsableItem> {
-    let mut out = Vec::new();
-    for it in &plan.items {
-        let mut s = Vec::new();
+/// Suggestions for one item, shared by the ACTIONS panel and the right-click menu.
+pub fn suggestions_for_item(it: &ItemView) -> Vec<Suggestion> {
+    let mut s = Vec::new();
+    {
         let n = it.name.to_lowercase();
         if n.contains("stuffed stocking") || n.contains("backpack expander") {
             s.push(Suggestion::Use);
@@ -425,12 +425,20 @@ pub fn usable_items(plan: &Plan) -> Vec<UsableItem> {
         if it.kind == crate::rules::Kind::Crate || n.contains("case") {
             s.push(Suggestion::Unbox);
         }
-        if !s.is_empty() {
+    }
+    s
+}
+
+pub fn usable_items(plan: &Plan) -> Vec<UsableItem> {
+    let mut out = Vec::new();
+    for it in &plan.items {
+        let suggestions = suggestions_for_item(it);
+        if !suggestions.is_empty() {
             out.push(UsableItem {
                 id: it.id,
                 name: it.name.clone(),
                 defindex: it.defindex,
-                suggestions: s,
+                suggestions,
             });
         }
     }

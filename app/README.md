@@ -46,7 +46,8 @@ The window shows the real backpack: TF2 panel colour (`#2E2B2A`), rarity borders
 quality colours taken from the game's own `clientscheme.res`, and item icons decoded
 straight out of `tf2_textures_*.vpk` (VTF/DXT5, cached in `cache/icons/`).
 
-Environment: `STEAM_API_DLL` overrides the DLL path.
+Environment: `STEAM_API_DLL` overrides the DLL path. `TF2SORTER_NO_AUTO_PLACE=1` disables
+automatic placement of newly granted items (the game client's acknowledge-first behavior).
 
 ## Modules
 
