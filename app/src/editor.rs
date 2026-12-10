@@ -18,6 +18,8 @@ pub enum SortKey {
     Level,
     Defindex,
     Slot,
+    /// The game's Date sort; item ids are allocated in grant order.
+    Date,
 }
 
 pub struct Editor {
@@ -731,6 +733,7 @@ impl Editor {
             SortKey::Level => a.level.cmp(&b.level),
             SortKey::Defindex => a.defindex.cmp(&b.defindex),
             SortKey::Slot => rules::slot_rank(&a.slot).cmp(&rules::slot_rank(&b.slot)),
+            SortKey::Date => a.id.cmp(&b.id),
         }
     }
 
@@ -931,6 +934,8 @@ mod tests {
 
     fn item(id: u64, def: u32, class: &str, slot: &str, craftable: bool, tradable: bool) -> ItemView {
         ItemView {
+            equipped: Vec::new(),
+            is_new: false,
             paintkit: None,
             decal: None,
             pos: 0,
@@ -1031,6 +1036,8 @@ mod tests {
             item(20, 0, "scout", "melee", true, true),
             // a strange weapon must be untouched
             ItemView {
+                equipped: Vec::new(),
+                is_new: false,
                 paintkit: None, quality: 11, ..item(30, 13, "scout", "primary", true, true) },
         ]);
         let report = e.dedupe_unique_weapons();

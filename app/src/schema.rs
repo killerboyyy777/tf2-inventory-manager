@@ -18,6 +18,57 @@ use std::sync::Mutex;
 static SCHEMA_CACHE_LOCK: Mutex<()> = Mutex::new(());
 static TMP_SEQ: AtomicU32 = AtomicU32::new(0);
 
+/// One entry of items_game's `attributes` block: everything the tooltip needs to
+/// render an attribute the way the game does.
+#[derive(Debug, Clone, Default)]
+pub struct AttributeDef {
+    pub index: u32,
+    pub name: String,
+    pub attribute_class: String,
+    /// localisation token, e.g. "#Attrib_DamageDone_Positive"
+    pub description_string: String,
+    /// how the value is turned into text ("value_is_percentage", "value_is_additive", ...)
+    pub description_format: String,
+    pub hidden: bool,
+    /// the game's sort/colour class: 0 neutral, 1 positive, 2 negative
+    pub effect_type: u32,
+    /// the raw attribute value is an integer, not float bits
+    pub stored_as_integer: bool,
+}
+
+/// One alternative style of an item (`visuals.styles.<id>`).
+#[derive(Debug, Clone, Default)]
+pub struct StyleDef {
+    pub id: u32,
+    /// localisation token for the style ("#TF_style1_gem_only")
+    pub name: String,
+    /// per-style backpack image, when the schema gives one
+    pub image: String,
+    pub skin: u32,
+}
+
+/// One `item_collections` entry: the war paint / weapon collection a def belongs to.
+#[derive(Debug, Clone, Default)]
+pub struct CollectionDef {
+    pub key: String,
+    /// localisation token for the collection's name
+    pub name: String,
+    /// item names, in the file's (rarity bucket) order
+    pub items: Vec<String>,
+    /// a master collection lists other collections instead of items
+    pub is_reference: bool,
+}
+
+/// One `item_sets` entry: the Polycount-style sets.
+#[derive(Debug, Clone, Default)]
+pub struct ItemSetDef {
+    pub key: String,
+    /// localisation token for the set's name
+    pub name: String,
+    /// item names as the schema writes them ("The Degreaser")
+    pub items: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ItemDef {
     pub defindex: u32,
@@ -36,6 +87,16 @@ pub struct ItemDef {
     pub item_quality: String,
     pub craft_class: String,
     pub craft_material_type: String,
+    /// `baseitem` "1": the canonical weapon of its family (not a festive/botkiller reskin)
+    pub baseitem: bool,
+    /// `visuals.styles`: the alternatives the style selector offers
+    pub styles: Vec<StyleDef>,
+    /// `tool.usage.loot_list`: a key into `Schema::loot_lists`
+    pub loot_list: String,
+    /// direct `item_set` reference, when a def carries one
+    pub item_set: String,
+    /// direct `collection` reference, when a def carries one
+    pub collection: String,
     /// `static_attrs` on the definition (and inherited from its prefabs), keyed by attribute
     /// id: "cannot trade" 1, "never craftable" 1, "is marketable" 0 and friends. These are
     /// baked into every item made from the def, which is why the game shows them as tags
@@ -207,10 +268,24 @@ pub struct Schema {
     pub score_types: HashMap<u32, String>,
     /// lowercase attribute name -> attribute def index (resolved from the schema)
     pub attributes: HashMap<String, u32>,
+    /// attribute def index -> its description data (the tooltip's attribute lines)
+    pub attribute_defs: HashMap<u32, AttributeDef>,
     /// quality name -> id
     pub qualities: HashMap<String, u32>,
     /// localization tokens (TF_Weapon_Scattergun -> "Scattergun")
     pub tokens: HashMap<String, String>,
+    /// `item_collections`, in file order
+    pub collections: Vec<CollectionDef>,
+    /// `item_sets`, in file order
+    pub item_sets: Vec<ItemSetDef>,
+    /// `client_loot_lists`: list name -> item names
+    pub loot_lists: HashMap<String, Vec<String>>,
+    /// unusual particle index -> particle system name
+    pub particle_systems: HashMap<u32, String>,
+    /// paint RGB integer -> the paint can defindex carrying it
+    pub paint_colors: HashMap<u32, u32>,
+    /// `item_levels` blocks (KillEaterRank, Journal_DuckBadge, ...) in rank order
+    pub item_levels: HashMap<String, Vec<u32>>,
     /// paintkit id -> the war paint item that carries it, built on first use. A decorated
     /// weapon only stores the paintkit id (attribute 834), so this is how it finds the
     /// paint's name, grade and artwork.
@@ -245,16 +320,36 @@ impl Schema {
         }
 
         let mut attributes = HashMap::new();
+        let mut attribute_defs: HashMap<u32, AttributeDef> = HashMap::new();
         if let Some(attr_obj) = vdf::get_obj(&root, "attributes") {
             for (idx_str, value) in attr_obj {
                 let Ok(idx) = idx_str.parse::<u32>() else { continue };
                 if let Value::Obj(def) = value {
-                    if let Some(name) = vdf::get_str(def, "name") {
+                    let name = vdf::get_str(def, "name").unwrap_or_default().to_string();
+                    let class = vdf::get_str(def, "attribute_class").unwrap_or_default().to_string();
+                    if !name.is_empty() {
                         attributes.insert(name.to_ascii_lowercase(), idx);
                     }
-                    if let Some(class) = vdf::get_str(def, "attribute_class") {
+                    if !class.is_empty() {
                         attributes.entry(class.to_ascii_lowercase()).or_insert(idx);
                     }
+                    attribute_defs.insert(
+                        idx,
+                        AttributeDef {
+                            index: idx,
+                            name,
+                            attribute_class: class,
+                            description_string: vdf::get_str(def, "description_string")
+                                .unwrap_or_default()
+                                .to_string(),
+                            description_format: vdf::get_str(def, "description_format")
+                                .unwrap_or_default()
+                                .to_string(),
+                            hidden: vdf::get_str(def, "hidden") == Some("1"),
+                            effect_type: effect_type_id(vdf::get_str(def, "effect_type")),
+                            stored_as_integer: vdf::get_str(def, "stored_as_integer") == Some("1"),
+                        },
+                    );
                 }
             }
         }
@@ -278,9 +373,12 @@ impl Schema {
             }
         }
 
-        let mut kill_eater_ranks: Vec<u32> = Vec::new();
+        // Every item_levels block in rank order: KillEaterRank drives strange names,
+        // Journal_DuckBadge drives the "Duck" name prefix.
+        let mut item_levels: HashMap<String, Vec<u32>> = HashMap::new();
         if let Some(levels) = vdf::get_obj(&root, "item_levels") {
-            if let Some(rank) = vdf::get_obj(levels, "KillEaterRank") {
+            for (block_name, block) in levels {
+                let Some(rank) = block.as_obj() else { continue };
                 let mut pairs: Vec<(u32, u32)> = rank
                     .iter()
                     .filter_map(|(k, v)| {
@@ -293,9 +391,11 @@ impl Schema {
                     })
                     .collect();
                 pairs.sort_by_key(|(i, _)| *i);
-                kill_eater_ranks = pairs.into_iter().map(|(_, s)| s).collect();
+                item_levels.insert(block_name.clone(), pairs.into_iter().map(|(_, s)| s).collect());
             }
         }
+        let kill_eater_ranks: Vec<u32> =
+            item_levels.get("KillEaterRank").cloned().unwrap_or_default();
 
         // which spell item applies which attribute: each spell lists what it sets in
         // tool.usage.attributes, so invert that
@@ -348,6 +448,92 @@ impl Schema {
             }
         }
 
+        // Paint colours: every def that bakes "set item tint RGB" into its attributes
+        // (the paint cans, plus a few medals) maps its packed RGB to its defindex.
+        // Paint cans win over anything else carrying the same colour.
+        let mut paint_colors: HashMap<u32, u32> = HashMap::new();
+        for (idx, (_, obj)) in &raw_by_index {
+            let Some(item_attributes) = vdf::get_obj(obj, "attributes") else { continue };
+            let Some(tint) = vdf::get_obj(item_attributes, "set item tint RGB") else { continue };
+            let Some(raw) = vdf::get_str(tint, "value") else { continue };
+            let rgb = raw
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .or_else(|| raw.trim().parse::<f32>().ok().map(|f| f as u32));
+            let Some(rgb) = rgb else { continue };
+            let item_name = vdf::get_str(obj, "item_name").unwrap_or_default().to_ascii_lowercase();
+            let def_name = vdf::get_str(obj, "name").unwrap_or_default();
+            let is_paint =
+                item_name.contains("paintcan") || def_name.starts_with("Paint Can");
+            let keep_existing = paint_colors.contains_key(&rgb) && !is_paint;
+            if !keep_existing {
+                paint_colors.insert(rgb, *idx);
+            }
+        }
+
+        // Collections: the items block is nested by rarity bucket, so flatten it.
+        let mut collections: Vec<CollectionDef> = Vec::new();
+        if let Some(list) = vdf::get_obj(&root, "item_collections") {
+            for (key, value) in list {
+                let Value::Obj(obj) = value else { continue };
+                let mut items = Vec::new();
+                if let Some(items_obj) = vdf::get_obj(obj, "items") {
+                    flatten_named_items(items_obj, &mut items);
+                }
+                collections.push(CollectionDef {
+                    key: key.clone(),
+                    name: vdf::get_str(obj, "name").unwrap_or(key).to_string(),
+                    items,
+                    is_reference: vdf::get_str(obj, "is_reference_collection") == Some("1"),
+                });
+            }
+        }
+
+        let mut item_sets: Vec<ItemSetDef> = Vec::new();
+        if let Some(sets) = vdf::get_obj(&root, "item_sets") {
+            for (key, value) in sets {
+                let Value::Obj(obj) = value else { continue };
+                let items = vdf::get_obj(obj, "items")
+                    .map(|o| o.iter().map(|(name, _)| name.clone()).collect())
+                    .unwrap_or_default();
+                item_sets.push(ItemSetDef {
+                    key: key.clone(),
+                    name: vdf::get_str(obj, "name").unwrap_or(key).to_string(),
+                    items,
+                });
+            }
+        }
+
+        let mut loot_lists: HashMap<String, Vec<String>> = HashMap::new();
+        if let Some(lists) = vdf::get_obj(&root, "client_loot_lists") {
+            for (key, value) in lists {
+                let Value::Obj(obj) = value else { continue };
+                let items = obj
+                    .iter()
+                    .filter(|(_, v)| matches!(v, Value::Str(_)))
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                loot_lists.insert(key.clone(), items);
+            }
+        }
+
+        // Unusual effects: the attached-particle table groups ids under a category;
+        // flatten every group into one id -> system name map.
+        let mut particle_systems: HashMap<u32, String> = HashMap::new();
+        if let Some(particles) = vdf::get_obj(&root, "attribute_controlled_attached_particles") {
+            for (_, group) in particles {
+                let Value::Obj(group) = group else { continue };
+                for (id, value) in group {
+                    let Ok(id) = id.parse::<u32>() else { continue };
+                    let Value::Obj(system) = value else { continue };
+                    if let Some(name) = vdf::get_str(system, "system") {
+                        particle_systems.entry(id).or_insert(name.to_string());
+                    }
+                }
+            }
+        }
+
         Ok(Schema {
             paint_grades,
             items,
@@ -356,8 +542,15 @@ impl Schema {
             kill_eater_ranks,
             score_types,
             attributes,
+            attribute_defs,
             qualities,
             tokens: HashMap::new(),
+            collections,
+            item_sets,
+            loot_lists,
+            particle_systems,
+            paint_colors,
+            item_levels,
             paintkit_to_def: std::sync::OnceLock::new(),
         })
     }
@@ -744,6 +937,394 @@ impl Schema {
             .map(|(k, _)| k.clone())
             .unwrap_or_else(|| format!("q{id}"))
     }
+
+    fn token_ci(&self, key: &str) -> Option<&String> {
+        self.tokens.get(key).or_else(|| {
+            self.tokens
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .map(|(_, v)| v)
+        })
+    }
+
+    /// Everything the tooltip needs about one attribute definition.
+    pub fn attribute_def(&self, index: u32) -> Option<&AttributeDef> {
+        self.attribute_defs.get(&index)
+    }
+
+    /// The attribute's value rendered the way the game renders it: percentage formats
+    /// turn a multiplier into a signed percentage, particle formats resolve names,
+    /// additive formats print the float or integer the GC sent.
+    pub fn attribute_value_text(&self, def: &AttributeDef, raw: u32) -> String {
+        let as_float = f32::from_bits(raw);
+        let as_uint = raw;
+        match def.description_format.as_str() {
+            "value_is_additive_percentage" => fmt_num(as_float * 100.0),
+            "value_is_account_id" => as_uint.to_string(),
+            "value_is_additive" => {
+                if def.stored_as_integer {
+                    as_uint.to_string()
+                } else {
+                    fmt_num(as_float)
+                }
+            }
+            "value_is_inverted_percentage" => {
+                if as_float < 1.0 {
+                    fmt_num((1.0 - as_float) * 100.0)
+                } else {
+                    fmt_num(as_float * 100.0 - 100.0)
+                }
+            }
+            "value_is_percentage" => fmt_num(as_float * 100.0 - 100.0),
+            "value_is_particle_index" => {
+                let index = if def.stored_as_integer { as_uint } else { as_float as u32 };
+                self.particle_effect_name(index)
+                    .unwrap_or_else(|| index.to_string())
+            }
+            "value_is_killstreakeffect_index" => {
+                let index = as_float as u32;
+                self.token_ci(&format!("Attrib_KillStreakEffect{index}"))
+                    .cloned()
+                    .unwrap_or_else(|| index.to_string())
+            }
+            "value_is_killstreak_idleeffect_index" => {
+                let index = as_float as u32;
+                self.token_ci(&format!("Attrib_KillStreakIdleEffect{index}"))
+                    .cloned()
+                    .unwrap_or_else(|| index.to_string())
+            }
+            // bitmasks have no printable value; the attribute text is the whole line
+            "value_is_or" => String::new(),
+            "value_is_item_def" => self
+                .get(as_uint)
+                .map(|d| self.display(d))
+                .unwrap_or_else(|| as_uint.to_string()),
+            "value_is_from_lookup_table" => fmt_num(as_float),
+            _ => {
+                if def.stored_as_integer {
+                    as_uint.to_string()
+                } else {
+                    fmt_num(as_float)
+                }
+            }
+        }
+    }
+
+    /// The full localised attribute line ("+15% damage bonus"), `%s1` filled in.
+    /// `None` when the schema has no description to show (the game prints nothing too).
+    pub fn attribute_description(&self, def: &AttributeDef, raw: u32) -> Option<String> {
+        let token = def.description_string.trim().trim_start_matches('#');
+        if token.is_empty() {
+            return None;
+        }
+        let template = self.token_ci(token)?;
+        let value = self.attribute_value_text(def, raw);
+        Some(template.replace("%s1", &value))
+    }
+
+    /// The style at `id`, if the def has one.
+    pub fn style<'a>(&self, def: &'a ItemDef, id: u32) -> Option<&'a StyleDef> {
+        def.styles.iter().find(|s| s.id == id)
+    }
+
+    /// Human-readable style name ("Gem Only") for `Style: <name>`.
+    pub fn style_name(&self, def: &ItemDef, id: u32) -> Option<String> {
+        let style = self.style(def, id)?;
+        if style.name.trim().is_empty() {
+            return None;
+        }
+        Some(
+            self.token_or_text(&style.name)
+                .unwrap_or_else(|| style.name.trim_start_matches('#').to_string()),
+        )
+    }
+
+    /// Per-style backpack image, when the schema gives one.
+    pub fn style_image<'a>(&self, def: &'a ItemDef, id: u32) -> Option<&'a str> {
+        let style = self.style(def, id)?;
+        if style.image.is_empty() {
+            None
+        } else {
+            Some(style.image.as_str())
+        }
+    }
+
+    /// Paint name for a packed RGB attribute value. The GC sends float bits for the
+    /// colour, so both the raw integer and its float interpretation are tried.
+    pub fn paint_color_name(&self, raw: u32) -> Option<String> {
+        let mut candidates = vec![raw];
+        let f = f32::from_bits(raw);
+        if f.is_finite() && f >= 0.0 && f <= u32::MAX as f32 {
+            candidates.push(f.round() as u32);
+        }
+        for candidate in candidates {
+            if let Some(defindex) = self.paint_colors.get(&candidate) {
+                if let Some(def) = self.items.get(defindex) {
+                    return Some(self.display(def));
+                }
+            }
+        }
+        None
+    }
+
+    /// Unusual effect name for attribute 134: the game's `Attrib_Particle<N>` token,
+    /// then the particle system name from the attached-particle table.
+    pub fn particle_effect_name(&self, index: u32) -> Option<String> {
+        let key = format!("Attrib_Particle{index}");
+        if let Some(name) = self.token_ci(&key) {
+            if !name.trim().is_empty() {
+                return Some(name.clone());
+            }
+        }
+        self.particle_systems.get(&index).cloned()
+    }
+
+    /// Does a collection/loot-list entry refer to this definition?
+    pub fn entry_matches_def(&self, entry: &str, def: &ItemDef) -> bool {
+        entry == def.name.as_str()
+            || entry == def.key.as_str()
+            || entry == def.item_name.trim_start_matches('#')
+            || self
+                .token_or_text(&def.item_name)
+                .map(|name| name == entry)
+                .unwrap_or(false)
+    }
+
+    /// The collection this def belongs to, from a direct reference or by being listed.
+    pub fn collection_of(&self, def: &ItemDef) -> Option<&CollectionDef> {
+        if !def.collection.is_empty() {
+            if let Some(c) = self.collections.iter().find(|c| {
+                c.key.eq_ignore_ascii_case(&def.collection)
+                    || c.name.eq_ignore_ascii_case(&def.collection)
+            }) {
+                return Some(c);
+            }
+        }
+        self.collections
+            .iter()
+            .find(|c| !c.is_reference && c.items.iter().any(|n| self.entry_matches_def(n, def)))
+    }
+
+    /// The item set this def belongs to (matched by display name, the way the schema
+    /// lists set members: "The Degreaser").
+    pub fn item_set_of(&self, def: &ItemDef, display: &str) -> Option<&ItemSetDef> {
+        if !def.item_set.is_empty() {
+            if let Some(s) = self.item_sets.iter().find(|s| {
+                s.key.eq_ignore_ascii_case(&def.item_set)
+                    || s.name.eq_ignore_ascii_case(&def.item_set)
+            }) {
+                return Some(s);
+            }
+        }
+        self.item_sets.iter().find(|s| {
+            s.items
+                .iter()
+                .any(|n| n.as_str() == display || self.entry_matches_def(n, def))
+        })
+    }
+
+    /// The loot list a crate / package references.
+    pub fn loot_list(&self, name: &str) -> Option<&Vec<String>> {
+        self.loot_lists.get(name)
+    }
+
+    /// Resolve a collection / loot-list / set entry to something printable: a known
+    /// def's display name, a localisation token, or the raw name with underscores
+    /// turned into spaces.
+    pub fn item_name_for_entry(&self, entry: &str) -> String {
+        // loot lists name weapons the way the GC does ("Upgradeable TF_WEAPON_...")
+        let bare = entry.strip_prefix("Upgradeable ").unwrap_or(entry);
+        if let Some(def) = self.items.values().find(|d| {
+            d.name == bare
+                || d.key == bare
+                || d.item_name.trim_start_matches('#') == bare
+        }) {
+            return self.display(def);
+        }
+        self.token_or_text(entry)
+            .unwrap_or_else(|| entry.replace('_', " "))
+    }
+
+    /// The base item name without quality/paint decoration ("Sniper Rifle"): the
+    /// paintkit name format prints this after the skin name.
+    pub fn base_name(&self, def: &ItemDef) -> String {
+        for raw in [&def.item_name, &def.item_type_name, &def.base_item_name, &def.name] {
+            if raw.trim().is_empty() {
+                continue;
+            }
+            if let Some(name) = self.token_or_text(raw) {
+                return name.replace('_', " ");
+            }
+        }
+        self.display(def)
+    }
+
+    /// The game's rank name for a score in an `item_levels` block ("Hale's Own").
+    pub fn level_name(&self, block: &str, score: u32) -> Option<String> {
+        let steps = self.item_levels.get(block)?;
+        if steps.is_empty() {
+            return None;
+        }
+        let mut rank = 0usize;
+        for (i, need) in steps.iter().enumerate() {
+            if score >= *need {
+                rank = i + 1;
+            } else {
+                break;
+            }
+        }
+        let rank = rank.min(steps.len().saturating_sub(1));
+        self.token_ci(&format!("{block}{rank}")).cloned()
+    }
+
+    /// The in-game rarity word for a war paint rarity key ("mythical" -> "Commando").
+    pub fn rarity_name(&self, rarity: &str) -> String {
+        let key = format!("Rarity_{}", title_word(rarity));
+        if let Some(name) = self.token_ci(&key) {
+            if !name.trim().is_empty() {
+                return name.clone();
+            }
+        }
+        grade_name(rarity)
+            .map(title_case)
+            .unwrap_or_else(|| title_word(rarity))
+    }
+
+    /// Every definition a paint kit can be applied to, sorted by display name and
+    /// deduplicated. Empty when the schema carries no paintkit data.
+    ///
+    /// `paintkit_weapon` is a template that ties a paintkit to a weapon family
+    /// (`paintkit_weapon_rocketlauncher` inherits `paintkit_weapon weapon_rocketlauncher`),
+    /// so the compatible weapons are the definitions sharing that weapon prefab. The
+    /// template defs themselves are war paints, not targets. A schema that marks
+    /// `can_apply_paintkit` directly (no weapon family) falls back to the literal match.
+    pub fn paint_targets(&self) -> Vec<(u32, String)> {
+        // every weapon family a paintkit_weapon template names
+        let weapon_prefabs: std::collections::HashSet<String> = self
+            .items
+            .values()
+            .filter(|def| {
+                def.prefabs
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case("paintkit_weapon"))
+            })
+            .flat_map(|def| def.prefabs.iter())
+            .filter(|p| p.to_ascii_lowercase().starts_with("weapon_"))
+            .map(|p| p.to_ascii_lowercase())
+            .collect();
+
+        let mut out: Vec<(u32, String)> = Vec::new();
+        if weapon_prefabs.is_empty() {
+            // No weapon family in this schema: take the literal can_apply_paintkit
+            // matches (a minimal/older schema), never the paintkit tool.
+            for (idx, def) in &self.items {
+                if *idx == 0
+                    || def.item_class.eq_ignore_ascii_case("tool")
+                    || def.prefabs.iter().any(|p| p.eq_ignore_ascii_case("paintkit_tool"))
+                {
+                    continue;
+                }
+                let applies = def
+                    .capabilities
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case("can_apply_paintkit"))
+                    || def
+                        .prefabs
+                        .iter()
+                        .any(|p| p.eq_ignore_ascii_case("paintkit_weapon"));
+                if applies {
+                    out.push((*idx, self.display(def)));
+                }
+            }
+        } else {
+            // One canonical definition per weapon family: the base item, then the
+            // lowest defindex. Festive/botkiller reskins share the family prefab but are
+            // not what the game offers when a paintkit is applied.
+            let mut canonical: HashMap<String, u32> = HashMap::new();
+            for (idx, def) in &self.items {
+                if *idx == 0 || def.paintkit.is_some() {
+                    continue;
+                }
+                for prefab in &def.prefabs {
+                    let key = prefab.to_ascii_lowercase();
+                    if !weapon_prefabs.contains(&key) {
+                        continue;
+                    }
+                    let better = match canonical.get(&key) {
+                        None => true,
+                        Some(old) => {
+                            let old_def = &self.items[old];
+                            (def.baseitem && !old_def.baseitem)
+                                || (def.baseitem == old_def.baseitem && idx < old)
+                        }
+                    };
+                    if better {
+                        canonical.insert(key, *idx);
+                    }
+                }
+            }
+            let mut seen = std::collections::HashSet::new();
+            for idx in canonical.values() {
+                if !seen.insert(*idx) {
+                    continue;
+                }
+                if let Some(def) = self.items.get(idx) {
+                    out.push((*idx, self.display(def)));
+                }
+            }
+        }
+        out.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+        out
+    }
+}
+
+/// items_game effect_type strings -> the game's sort order (neutral, positive, negative).
+fn effect_type_id(raw: Option<&str>) -> u32 {
+    match raw.unwrap_or_default().to_ascii_lowercase().as_str() {
+        "positive" => 1,
+        "negative" => 2,
+        _ => 0,
+    }
+}
+
+/// Flatten `item_collections.items`, which nests entries under rarity buckets.
+fn flatten_named_items(obj: &Obj, out: &mut Vec<String>) {
+    for (key, value) in obj {
+        match value {
+            Value::Obj(inner) => flatten_named_items(inner, out),
+            Value::Str(_) => out.push(key.clone()),
+        }
+    }
+}
+
+/// Attribute values are floats most of the time; print them the way the game does:
+/// no trailing `.0`, at most two decimals.
+fn fmt_num(value: f32) -> String {
+    if !value.is_finite() {
+        return value.to_string();
+    }
+    let rounded = (value * 100.0).round() / 100.0;
+    if rounded.fract() == 0.0 {
+        format!("{}", rounded as i64)
+    } else {
+        let text = format!("{rounded:.2}");
+        text.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+fn title_word(word: &str) -> String {
+    let mut chars = word.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+fn title_case(word: &str) -> String {
+    word.split_whitespace()
+        .map(title_word)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 
@@ -833,6 +1414,15 @@ fn merge(into: &mut ItemDef, from: &ItemDef) {
     take!(base_item_name);
     take!(holiday_restriction);
     take!(image_inventory);
+    take!(loot_list);
+    take!(item_set);
+    take!(collection);
+    if !into.baseitem {
+        into.baseitem = from.baseitem;
+    }
+    if into.styles.is_empty() {
+        into.styles = from.styles.clone();
+    }
     if into.used_by_classes.is_empty() {
         into.used_by_classes = from.used_by_classes.clone();
     }
@@ -888,6 +1478,9 @@ fn apply_fields(def: &mut ItemDef, raw: &Obj, attrs: &HashMap<String, u32>) {
     if let Some(v) = vdf::get_str(raw, "craft_material_type") {
         def.craft_material_type = v.to_string();
     }
+    if let Some(v) = vdf::get_str(raw, "baseitem") {
+        def.baseitem = v == "1";
+    }
     // static_attrs are attribute names, so they need the attribute table; wildcard handles
     // ""
     if let Some(static_attrs) = vdf::get_obj(raw, "static_attrs") {
@@ -909,6 +1502,42 @@ fn apply_fields(def: &mut ItemDef, raw: &Obj, attrs: &HashMap<String, u32>) {
     }
     if let Some(v) = vdf::get_str(raw, "image_inventory") {
         def.image_inventory = v.to_string();
+    }
+    if let Some(v) = vdf::get_str(raw, "collection") {
+        def.collection = v.to_string();
+    }
+    if let Some(v) = vdf::get_str(raw, "item_set") {
+        def.item_set = v.to_string();
+    }
+    // `tool.usage.loot_list` is how crates and packages name their contents.
+    if let Some(tool) = vdf::get_obj(raw, "tool") {
+        if let Some(usage) = vdf::get_obj(tool, "usage") {
+            if let Some(v) = vdf::get_str(usage, "loot_list") {
+                def.loot_list = v.to_string();
+            }
+        }
+    }
+    if let Some(v) = vdf::get_str(raw, "loot_list") {
+        def.loot_list = v.to_string();
+    }
+    // `visuals.styles`: style id -> name (and the per-style image when there is one)
+    if let Some(visuals) = vdf::get_obj(raw, "visuals") {
+        if let Some(styles) = vdf::get_obj(visuals, "styles") {
+            for (key, value) in styles {
+                let Ok(id) = key.parse::<u32>() else { continue };
+                let Some(style) = value.as_obj() else { continue };
+                def.styles.push(StyleDef {
+                    id,
+                    name: vdf::get_str(style, "name").unwrap_or_default().to_string(),
+                    image: vdf::get_str(style, "image_inventory")
+                        .unwrap_or_default()
+                        .to_string(),
+                    skin: vdf::get_str(style, "skin")
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(id),
+                });
+            }
+        }
     }
     if let Some(attrs) = vdf::get_obj(raw, "static_attrs") {
         if let Some(v) = vdf::get_str(attrs, "paintkit_proto_def_index") {
@@ -986,6 +1615,11 @@ mod tests {
             {
                 "name" "cannot craft"
                 "attribute_class" "cannot_craft"
+                "description_string" "#Attrib_CannotCraft"
+                "description_format" "value_is_additive"
+                "hidden" "1"
+                "effect_type" "negative"
+                "stored_as_integer" "1"
             }
         }
         "qualities" { "unique" "6" "strange" "11" }
@@ -1019,6 +1653,123 @@ mod tests {
         assert_eq!(schema.attr("cannot craft"), Some(198));
         assert_eq!(schema.attr("CANNOT CRAFT"), Some(198));
         assert_eq!(schema.quality_name(11), "strange");
+    }
+
+    /// The attribute table keeps the description data, not just the name -> id mapping.
+    #[test]
+    fn attribute_defs_keep_description_data() {
+        let schema = Schema::from_text(SAMPLE).unwrap();
+        let def = schema.attribute_def(198).unwrap();
+        assert_eq!(def.index, 198);
+        assert_eq!(def.name, "cannot craft");
+        assert_eq!(def.description_string, "#Attrib_CannotCraft");
+        assert_eq!(def.description_format, "value_is_additive");
+        assert!(def.hidden);
+        assert_eq!(def.effect_type, 2, "negative");
+        assert!(def.stored_as_integer);
+    }
+
+    const SAMPLE_DETAILS: &str = r##"
+    "items_game"
+    {
+        "items"
+        {
+            "5000"
+            {
+                "name" "Structured Hat"
+                "item_class" "tf_wearable"
+                "item_slot" "hat"
+                "visuals"
+                {
+                    "styles"
+                    {
+                        "0" { "name" "#TF_Style_Normal" }
+                        "1" { "name" "#TF_Style_Gem" "image_inventory" "backpack/hat_gem" }
+                    }
+                }
+            }
+            "5027"
+            {
+                "name" "Paint Can 1"
+                "item_class" "tool"
+                "item_name" "#TF_Tool_PaintCan_1"
+                "attributes"
+                {
+                    "set item tint RGB" { "attribute_class" "set_item_tint_rgb" "value" "7511618" }
+                }
+            }
+        }
+        "item_collections"
+        {
+            "Test_collection"
+            {
+                "name" "#Test_collection"
+                "items"
+                {
+                    "rare" { "Structured Hat" "10" }
+                }
+            }
+        }
+        "item_sets"
+        {
+            "test_set"
+            {
+                "name" "#TF_Set_Test"
+                "items" { "Structured Hat" "1" }
+            }
+        }
+        "client_loot_lists"
+        {
+            "test_loot"
+            {
+                "Structured Hat" "1"
+                "lootlist_job_templates" { "add_kill_eater_and_strange" "1" }
+            }
+        }
+        "attribute_controlled_attached_particles"
+        {
+            "cosmetic_unusual_effects"
+            {
+                "6" { "system" "superrare_confetti_green" }
+            }
+        }
+    }
+    "##;
+
+    /// Styles, collections, sets, loot lists, paint colours and particle systems all
+    /// come out of the schema so the tooltip can print the game's sections.
+    #[test]
+    fn detail_tables_parse() {
+        let mut schema = Schema::from_text(SAMPLE_DETAILS).unwrap();
+        let tokens = r#"
+        "lang" { "Tokens" {
+            "TF_Style_Gem" "Gem Only"
+            "TF_Tool_PaintCan_1" "Paint Can 1"
+        } }
+        "#;
+        schema.load_tokens_bytes(tokens.as_bytes()).unwrap();
+
+        let hat = schema.get(5000).unwrap();
+        assert_eq!(hat.styles.len(), 2);
+        assert_eq!(schema.style_name(hat, 1).as_deref(), Some("Gem Only"));
+        assert_eq!(schema.style_image(hat, 1), Some("backpack/hat_gem"));
+        assert!(schema.style_image(hat, 0).is_none());
+
+        let collection = schema.collection_of(hat).expect("hat is in the test collection");
+        assert_eq!(collection.items, vec!["Structured Hat".to_string()]);
+
+        let set = schema.item_set_of(hat, "Structured Hat").expect("hat is in the test set");
+        assert_eq!(set.key, "test_set");
+
+        let loot = schema.loot_list("test_loot").unwrap();
+        assert_eq!(
+            loot,
+            &vec!["Structured Hat".to_string()],
+            "nested job templates are not items"
+        );
+
+        assert_eq!(schema.paint_color_name(7511618), Some("Paint Can 1".to_string()));
+        assert_eq!(schema.particle_effect_name(6), Some("superrare_confetti_green".to_string()));
     }
 }
 

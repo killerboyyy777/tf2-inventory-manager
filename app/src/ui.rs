@@ -50,8 +50,6 @@ const COLS: u32 = 10;
 const ROWS: u32 = 5;
 // Slots are TF2's own size: backpackpanel.res sets item_backpack_offcenter_x -288
 // (grid 576 wide), xdelta 4, ydelta 3. 10 columns => (576 - 9*4)/10 = 54 px slots.
-const CELL_W: f32 = 54.0;
-const CELL_H: f32 = 54.0;
 const GAP: f32 = 4.0;
 const ROW_GAP: f32 = 3.0;
 const PER_PAGE: u32 = COLS * ROWS;
@@ -635,7 +633,8 @@ struct Filters {
     /// ids hidden by `hide_dupes` - filled in by App before drawing
     hidden_dupes: std::collections::HashSet<u64>,
     /// draw the item's quality colour as a frame (TF2 cl_showbackpackrarities)
-    rarity: bool,
+    /// `cl_showbackpackrarities`: 0 = off (default), 1 = quality, 2 = marketable only.
+    rarity: u8,
 }
 
 impl Filters {
@@ -685,7 +684,7 @@ impl Default for Filters {
             missing_only: false,
             unplaced_items: Default::default(),
             hidden_dupes: Default::default(),
-            rarity: true,
+            rarity: 0,
         }
     }
 }
@@ -707,11 +706,23 @@ impl Filters {
         }
 
         let text = self.text.to_lowercase();
-        if !text.is_empty()
-            && !i.name.to_lowercase().contains(&text)
-            && !i.weapon.to_lowercase().contains(&text)
-        {
-            return false;
+        if !text.is_empty() {
+            // The game searches the whole localized description, not just the title:
+            // "Ubers", "damage" and attribute text all find their items.
+            let haystack = i.name.to_lowercase()
+                + " "
+                + &i.weapon.to_lowercase()
+                + " "
+                + &i.class.to_lowercase()
+                + " "
+                + &i.slot.to_lowercase()
+                + " "
+                + &i.desc.to_lowercase()
+                + " "
+                + &i.info.iter().map(|s| s.to_lowercase()).collect::<Vec<_>>().join(" ");
+            if !haystack.contains(&text) {
+                return false;
+            }
         }
         if !self.quality.test(i.quality) {
             return false;
@@ -1066,7 +1077,8 @@ pub fn distinct_qualities(items: &[crate::pipeline::ItemView]) -> Vec<u32> {
 /// only fall back to a balanced split when the count is prime-ish.
 fn pager_layout(pages: u32, width: f32) -> (usize, usize) {
     const GAP: f32 = 3.0;
-    const MIN_W: f32 = 34.0;
+    // TF2's page strip uses ~25 px buttons, 13 px tall and 3 px apart, 20 per row.
+    const MIN_W: f32 = 25.0;
     const MAX_PER_ROW: usize = 20;
 
     let total = pages.max(1) as usize;
@@ -1086,7 +1098,7 @@ fn pager_layout(pages: u32, width: f32) -> (usize, usize) {
 
 fn pager(ui: &mut egui::Ui, page: &mut u32, pages: u32, occ: &[u32], width: f32, pad_x: f32) -> Option<u32> {
     const GAP: f32 = 3.0;
-    const H: f32 = 16.0;
+    const H: f32 = 13.0;
     let mut hovered = None;
 
     let total = pages as usize;
@@ -1153,7 +1165,7 @@ fn pager(ui: &mut egui::Ui, page: &mut u32, pages: u32, occ: &[u32], width: f32,
 /// TF2-style item tooltip: quality-coloured name, type line, description and
 /// the craftable/tradable flags. Used by both panels so the live backpack is
 /// readable too.
-fn item_tooltip(ui: &mut egui::Ui, it: &ItemView, slot: u32) {
+fn item_tooltip(ui: &mut egui::Ui, it: &ItemView, slot: Option<u32>) {
     ui.horizontal(|ui| {
         ui.label(
             egui::RichText::new(it.name.to_uppercase())
@@ -1194,7 +1206,9 @@ fn item_tooltip(ui: &mut egui::Ui, it: &ItemView, slot: u32) {
         parts.push(it.slot.to_uppercase());
     }
     parts.retain(|p| !p.trim().is_empty() && p.trim() != "-");
-    parts.push(format!("SLOT {slot}"));
+    if let Some(slot) = slot {
+        parts.push(format!("SLOT {slot}"));
+    }
     let kind_line = parts.join(" - ");
     ui.label(
         egui::RichText::new(kind_line)
@@ -1294,7 +1308,7 @@ struct CellState {
     dim: bool,
     /// in the live bag but not in the plan yet (empty-plan mode) - drawn with a bright ring
     missing: bool,
-    show_rarity: bool,
+    show_rarity: u8,
 }
 
 fn paint_cell(
@@ -1343,16 +1357,7 @@ fn paint_cell(
         } else {
             rarity
         };
-        if state.show_rarity {
-            // TF2's rarity borders tint the whole slot, not just an outline
-            let q = rarity;
-            let mix = |c: u8, qc: u8| ((c as u16 * 94 + qc as u16 * 10) / 104) as u8;
-            painter.rect_filled(
-                rect,
-                egui::CornerRadius::same(2),
-                egui::Color32::from_rgb(mix(bg.0, q.r()), mix(bg.1, q.g()), mix(bg.2, q.b())),
-            );
-        }
+        // The game draws only a rarity border texture, never a slot-wide tint.
         if let Some(t) = tex {
             let side = rect.height() - 14.0;
             let icon_rect = egui::Rect::from_center_size(
@@ -1420,7 +1425,9 @@ fn paint_cell(
                 egui::StrokeKind::Inside,
             );
         }
-        if state.show_rarity && !state.selected {
+        let show_rarity = state.show_rarity > 0
+            && (state.show_rarity == 1 || it.marketable == Some(true));
+        if show_rarity && !state.selected {
             painter.rect_stroke(
                 rect,
                 egui::CornerRadius::same(2),
@@ -1899,6 +1906,48 @@ impl eframe::App for App {
                 self.message = "REDO".into();
             }
         }
+        // TF2's backpack shortcuts: PageUp/PageDown flip pages, X deletes the selected
+        // item (through the normal confirm step), Escape cancels a pending tool or drag.
+        if !ctx.wants_keyboard_input() {
+            let (next, prev, delete, escape) = ctx.input(|i| {
+                let cmd = i.modifiers.command;
+                (
+                    !cmd && i.key_pressed(egui::Key::PageDown),
+                    !cmd && i.key_pressed(egui::Key::PageUp),
+                    !cmd && i.key_pressed(egui::Key::X),
+                    i.key_pressed(egui::Key::Escape),
+                )
+            });
+            if next || prev {
+                let pages = self.plan.as_ref().map(|p| p.pages.max(1)).unwrap_or(1);
+                let page = if self.editor.is_some() {
+                    &mut self.page_plan
+                } else {
+                    &mut self.page_live
+                };
+                if next {
+                    *page = if *page >= pages { 1 } else { *page + 1 };
+                } else {
+                    *page = if *page <= 1 { pages } else { *page - 1 };
+                }
+            }
+            if delete {
+                if let Some(e) = &self.editor {
+                    if let Some(&id) = e.selection.iter().next() {
+                        self.pending_action = Some(crate::actions::Action::Delete { item: id });
+                        self.show_actions = true;
+                    }
+                }
+            }
+            if escape {
+                self.pending_tool = None;
+                self.pending_action = None;
+                if let Some(e) = &mut self.editor {
+                    e.dragging = None;
+                    e.selection.clear();
+                }
+            }
+        }
         // remember the plan a couple of seconds after the last edit, so closing the window
         // (or a crash) never costs a whole rearrangement
         if let Some(e) = &self.editor {
@@ -2058,7 +2107,7 @@ impl eframe::App for App {
 
                     labelled_check(ui, &mut self.filters.craftable_only, "CRAFTABLE");
                     labelled_check(ui, &mut self.filters.tradable_only, "TRADABLE");
-                    labelled_check(ui, &mut self.filters.halloween_only, "HOLIDAY");
+                    labelled_check(ui, &mut self.filters.halloween_only, "HALLOWEEN");
                     labelled_check(ui, &mut self.filters.hide_dupes, "HIDE DUPLICATE WEAPONS").on_hover_ui(|ui| {
                             paint_text(
                                 ui,
@@ -2078,7 +2127,26 @@ impl eframe::App for App {
                                 340.0,
                             );
                         });
-                    labelled_check(ui, &mut self.filters.rarity, "RARITY BORDERS");
+                    egui::ComboBox::from_id_salt("rarity")
+                        .width(120.0)
+                        .selected_text(
+                            egui::RichText::new(
+                                ["RARITY: OFF", "RARITY: ALL", "RARITY: MARKETABLE"][
+                                    self.filters.rarity as usize
+                                ],
+                            )
+                            .size(11.0),
+                        )
+                        .show_ui(ui, |ui| {
+                            for (i, s) in ["RARITY: OFF", "RARITY: ALL", "RARITY: MARKETABLE"]
+                                .iter()
+                                .enumerate()
+                            {
+                                if popup_row(ui, self.filters.rarity as usize == i, s) {
+                                    self.filters.rarity = i as u8;
+                                }
+                            }
+                        });
                     ui.separator();
                     let remember_before = self.settings.remember_layout;
                     labelled_check(ui, &mut self.settings.remember_layout, "REMEMBER LAYOUT");
@@ -2189,6 +2257,25 @@ impl eframe::App for App {
                                 e.sort_all(&[SortKey::Name], self.sort_desc);
                             } else {
                                 e.sort_selection(&[SortKey::Name], self.sort_desc);
+                            }
+                        }
+                    }
+                    // The game's five sort controls, mapped to the local keys. Type uses
+                    // defindex because it groups the same item type together.
+                    for (label, key) in [
+                        ("Rarity", SortKey::Quality),
+                        ("Type", SortKey::Defindex),
+                        ("Class", SortKey::ClassSlotName),
+                        ("Slot", SortKey::Slot),
+                        ("Date", SortKey::Date),
+                    ] {
+                        if ui.button(label).clicked() {
+                            if let Some(e) = &mut self.editor {
+                                if sort_all {
+                                    e.sort_all(&[key], self.sort_desc);
+                                } else {
+                                    e.sort_selection(&[key], self.sort_desc);
+                                }
                             }
                         }
                     }
@@ -2454,6 +2541,19 @@ impl eframe::App for App {
                                         .color(egui::Color32::from_rgb(170, 161, 137)),
                                     );
                                     ui.add_space(10.0);
+                                    // CLEAR PLAN enters this mode; give the user the toggle
+                                    // the Apply hint refers to instead of a dead end.
+                                    let mut empty = self
+                                        .editor
+                                        .as_ref()
+                                        .map(|e| e.empty_plan)
+                                        .unwrap_or(false);
+                                    labelled_check(ui, &mut empty, "EMPTY");
+                                    if let Some(e) = &mut self.editor {
+                                        if empty != e.empty_plan {
+                                            e.set_empty_plan(empty);
+                                        }
+                                    }
                                     self.clear_plan_button(ui);
                                 },
                             );
@@ -2878,8 +2978,32 @@ impl App {
         field(ui, "TOOL ID", &mut self.form_tool, "key / wrap / nametag / paint / part / xifier");
         field(ui, "ITEM IDS", &mut self.form_ids, "comma-separated, for craft / trade-up");
         field(ui, "EXTRA", &mut self.form_extra, "recipe, style, sort type or Steam ID");
-        if self.form_action == ActionKind::Name {
-            field(ui, "NAME", &mut self.form_name, "the new item name");
+        if self.form_action == ActionKind::Name || self.form_action == ActionKind::Describe {
+            let limit = if self.form_action == ActionKind::Name {
+                40
+            } else {
+                80
+            };
+            let used = self.form_name.trim().chars().count();
+            field(
+                ui,
+                if limit == 40 { "NAME" } else { "DESCRIPTION" },
+                &mut self.form_name,
+                if limit == 40 {
+                    "the new custom name"
+                } else {
+                    "the new custom description"
+                },
+            );
+            ui.label(
+                egui::RichText::new(format!("{used}/{limit} characters (the game's limit)"))
+                    .size(11.0)
+                    .color(if used > limit {
+                        egui::Color32::from_rgb(220, 80, 80)
+                    } else {
+                        egui::Color32::from_rgb(150, 142, 122)
+                    }),
+            );
         }
         if self.form_action == ActionKind::RemoveAttribute {
             egui::ComboBox::from_label("ATTRIBUTE")
@@ -3210,6 +3334,10 @@ impl App {
                 if name.is_empty() || name.contains('\0') {
                     return Err("NAME must be non-empty and contain no NUL bytes".into());
                 }
+                // Valve caps custom names at 40 characters (rename_tool_ui.cpp).
+                if name.chars().count() > 40 {
+                    return Err("NAME is longer than 40 characters (the game's limit)".into());
+                }
                 act::Action::NameItem {
                     nametag: tool()?,
                     item: id()?,
@@ -3221,6 +3349,10 @@ impl App {
                 let text = self.form_name.trim();
                 if text.is_empty() || text.contains('\0') {
                     return Err("DESCRIPTION must be non-empty and contain no NUL bytes".into());
+                }
+                // Descriptions allow 80 characters in the game.
+                if text.chars().count() > 80 {
+                    return Err("DESCRIPTION is longer than 80 characters (the game's limit)".into());
                 }
                 act::Action::NameItem {
                     nametag: tool()?,
@@ -3535,19 +3667,20 @@ impl App {
         // Reserve the page strip plus a real gap above the filter bar. The strip wraps, so the
         // reserve has to follow its row count: 2 rows at 40 pages, 3 at 80 (the 4,000-item cap).
         let (_, strip_rows) = pager_layout(pages, panel_w);
-        let reserve = 40.0 + strip_rows as f32 * 19.0;
-        let by_h = ((ui.available_height() - reserve) / ROWS as f32) - ROW_GAP;
+        let reserve = 40.0 + strip_rows as f32 * (13.0 + 3.0);
+        let by_h = (ui.available_height() - reserve) / ROWS as f32;
         // side-by-side halves the width, so a hard 54pt floor would push the grid past the
         // column and clip the right panel. Let small panels shrink further.
         // the cell never exceeds what the width allows: a hard 54pt floor made the grid
         // overflow its column at higher zoom and clip the right-hand panel
         let cell = by_w.min(by_h).clamp(24.0, 104.0 * grow);
-        let grid_w = COLS as f32 * (cell + GAP);
+        let grid_w = COLS as f32 * cell + (COLS - 1) as f32 * GAP;
         let pad_x = ((panel_w - grid_w) / 2.0).max(0.0);
         let label_px = (cell * 0.105).clamp(9.0, 12.0);
         // centre the block (grid + page strip) in whatever height is left, instead of
         // pinning it to the top and leaving a dead band underneath
-        let grid_h = ROWS as f32 * (cell + ROW_GAP);
+        // egui's item_spacing.y provides the 3 pt row gap; only ROWS-1 gaps exist.
+        let grid_h = ROWS as f32 * cell + (ROWS - 1) as f32 * ROW_GAP;
         let top_pad = ((avail_h - (grid_h + reserve)) * 0.5).max(2.0);
         ui.add_space(top_pad);
 
@@ -3627,7 +3760,30 @@ impl App {
                     // be dimmed by a filter. In empty-plan mode, CURRENT also dims the items
                     // already dragged into the plan.
                     let dim = !editable && empty_mode && item_id.is_some() && !missing;
-                    let tex = item.and_then(|i| self.tex(i));
+                    // While dragging, egui reports hover on the source cell, so use geometry
+                    // to highlight the real drop target. Empty cells never get a hover border.
+                    let dragging = self
+                        .editor
+                        .as_ref()
+                        .map(|e| e.dragging.is_some())
+                        .unwrap_or(false);
+                    let pointer_here = ui.input(|i| {
+                        i.pointer
+                            .interact_pos()
+                            .map(|p| rect.contains(p))
+                            .unwrap_or(false)
+                    });
+                    let hovered = if dragging {
+                        pointer_here && item_id.is_some()
+                    } else {
+                        resp.hovered() && item_id.is_some()
+                    };
+                    // The game empties the source slot while an item is dragged.
+                    let dragging_id = self.editor.as_ref().and_then(|e| e.dragging);
+                    let hidden_source = dragging && item_id.is_some() && item_id == dragging_id;
+                    let drawn_item = if hidden_source { None } else { item };
+                    let hovered = hovered && !hidden_source;
+                    let tex = drawn_item.and_then(|i| self.tex(i));
 
                     let decal_tex = item
                         .and_then(|i| i.decal)
@@ -3635,12 +3791,12 @@ impl App {
                     paint_cell(
                         &ui.painter_at(rect),
                         rect,
-                        item,
+                        drawn_item,
                         tex,
                         decal_tex,
                         CellState {
                             selected,
-                            hovered: resp.hovered(),
+                            hovered,
                             dim,
                             missing,
                             show_rarity: self.filters.rarity,
@@ -3787,10 +3943,13 @@ impl App {
                         }
                     }
 
-                    // Right-click behaves like the in-game backpack: a per-item action
-                    // menu instead of forcing the user through the separate ACTIONS panel.
-                    resp.context_menu(|ui| {
-                        if let Some(it) = item {
+                    // The game selects the item under the cursor before showing its menu.
+                    // Empty cells have no menu; AUTO REFINED lives in the ACTIONS panel.
+                    if let (Some(it), Some(id)) = (item, item_id) {
+                        if let Some(e) = &mut self.editor {
+                            e.select_only(id);
+                        }
+                        resp.context_menu(|ui| {
                             ui.label(egui::RichText::new(&it.name).strong());
                             ui.separator();
                             for suggestion in act::suggestions_for_item(it) {
@@ -3868,19 +4027,15 @@ impl App {
                             }
                             // War paints are consumed and transformed into a NEW decorated
                             // weapon of a chosen definition; they are never applied to the
-                            // item under the cursor.
+                            // item under the cursor. The game's list is schema-driven and
+                            // includes definitions the player does not own yet.
                             if act::suggestions_for_item(it)
                                 .contains(&act::Suggestion::WarPaint)
                             {
                                 let mut defs: Vec<(String, u32)> = plan
-                                    .items
+                                    .paint_targets
                                     .iter()
-                                    .filter(|p| {
-                                        p.kind == Kind::Weapon
-                                            && p.paintkit.is_none()
-                                            && p.defindex != 0
-                                    })
-                                    .map(|p| (p.name.clone(), p.defindex))
+                                    .map(|(defindex, name)| (name.clone(), *defindex))
                                     .collect();
                                 defs.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
                                 defs.dedup_by(|a, b| a.1 == b.1);
@@ -3900,33 +4055,43 @@ impl App {
                                     });
                                 }
                             }
-                            if it.craftable == Some(true) && it.kind == Kind::Weapon
-                                && ui.button("CRAFT -> SCRAP (select 2)").clicked()
-                            {
-                                self.pending_action = Some(act::Action::Craft {
-                                    items: vec![it.id],
-                                    recipe: crate::crafting::RECIPE_SCRAP,
-                                });
-                                self.form_error = "select one more weapon in the backpack".into();
+                            ui.separator();
+                            if ui.button("DELETE ITEM").clicked() {
+                                self.pending_action = Some(act::Action::Delete { item: it.id });
                                 self.show_actions = true;
                             }
-                        }
-                        ui.separator();
-                        if ui.button("AUTO REFINED ALL").clicked() {
-                            self.pending_auto = true;
-                            self.show_actions = true;
-                        }
-                    });
-
-                    if let Some(it) = item {
-                        resp.on_hover_ui(|ui| {
-                            ui.set_max_width(340.0);
-                            item_tooltip(ui, it, pos);
+                            if it.kind == Kind::Weapon && it.craftable == Some(true)
+                                && ui.button("CRAFT -> SCRAP (add a second weapon)").clicked()
+                            {
+                                // Never prepare a one-weapon recipe: it cannot succeed.
+                                // Hand the user the ACTIONS form with this weapon pre-filled.
+                                self.form_action = ActionKind::Craft;
+                                self.form_ids = it.id.to_string();
+                                self.form_extra = crate::crafting::RECIPE_SCRAP.to_string();
+                                self.form_error =
+                                    "add one more weapon ID to ITEM IDS, then PREPARE".into();
+                                self.show_actions = true;
+                            }
                         });
+                    }
+
+                    // The game hides the mouseover panel while dragging; egui's
+                    // item_spacing.y already supplies the 3 pt row gap.
+                    let dragging = self
+                        .editor
+                        .as_ref()
+                        .map(|e| e.dragging.is_some())
+                        .unwrap_or(false);
+                    if !dragging {
+                        if let Some(it) = item {
+                            resp.on_hover_ui(|ui| {
+                                ui.set_max_width(340.0);
+                                item_tooltip(ui, it, Some(pos));
+                            });
+                        }
                     }
                 }
             });
-            ui.add_space(ROW_GAP);
         }
 
         // Newly granted items sit at position 0 until TF2 assigns them a slot. They have
@@ -3948,7 +4113,14 @@ impl App {
                             .weak(),
                     );
                 });
-                let first_free = act::first_free_slot(plan);
+                // Each button needs its own slot: computing one free slot before the loop
+                // made two clicks in a row overwrite the same pending placement.
+                let mut used: std::collections::BTreeSet<u32> = plan
+                    .items
+                    .iter()
+                    .filter(|i| i.pos > 0)
+                    .map(|i| i.pos)
+                    .collect();
                 ui.horizontal_wrapped(|ui| {
                     for it in new_items {
                         if let Some(t) = self.tex(it) {
@@ -3963,13 +4135,17 @@ impl App {
                         } else {
                             it.name.clone()
                         };
-                        if ui.button(label).on_hover_ui(|ui| item_tooltip(ui, it, 0)).clicked() {
+                        if ui.button(label)
+                            .on_hover_ui(|ui| item_tooltip(ui, it, None))
+                            .clicked()
+                        {
                             self.message = format!("{} is unplaced (no slot yet)", it.name);
                         }
                         // Valve's pickup panel gives a new item the first free slot when
                         // the player acknowledges it. Offer the same explicit action.
-                        if let Some(slot) = first_free {
+                        if let Some(slot) = (1..=plan.slots).find(|s| !used.contains(s)) {
                             if ui.small_button("PLACE IN BAG").clicked() {
+                                used.insert(slot);
                                 self.pending_action = Some(act::Action::Place {
                                     item: it.id,
                                     position: slot,
@@ -4028,17 +4204,6 @@ impl App {
                     .collect(),
                 None => vec![0; pages as usize],
             }
-        } else if filtering {
-            (1..=pages)
-                .map(|p| {
-                    let lo = (p as usize - 1) * PER_PAGE as usize;
-                    if lo >= hits.len() {
-                        0
-                    } else {
-                        (hits.len().min(lo + PER_PAGE as usize) - lo) as u32
-                    }
-                })
-                .collect()
         } else {
             (1..=pages)
                 .map(|p| {
@@ -4225,7 +4390,11 @@ mod pager_tests {
     fn narrow_strip_wraps_without_overflow() {
         let (per_row, rows) = pager_layout(80, 400.0);
         assert!(per_row * rows >= 80, "{per_row}x{rows} cannot hold 80 pages");
-        assert!(per_row as f32 * 37.0 <= 400.0 + 1.0, "row is wider than the strip");
+        // TF2's page buttons are 25 px with a 3 px gap, not the old 34 px estimate.
+        assert!(
+            per_row as f32 * (25.0 + 3.0) <= 400.0 + 1.0,
+            "row is wider than the strip"
+        );
     }
 }
 
@@ -4315,6 +4484,8 @@ mod dupe_filter_tests {
 
     fn item(id: u64, defindex: u32, craftable: bool, tradable: bool) -> ItemView {
         ItemView {
+            equipped: Vec::new(),
+            is_new: false,
             paintkit: None,
             wear: String::new(),
             strange_rank: None,
@@ -4405,6 +4576,8 @@ mod icon_pick_tests {
 
     fn item(name: &str, icon: &str, icon_url: &str) -> ItemView {
         ItemView {
+            equipped: Vec::new(),
+            is_new: false,
             paintkit: None,
             decal: None,
             pos: 1,
@@ -4694,5 +4867,16 @@ mod icon_pick_tests {
                 assert!(per_row <= 20, "TF2 caps the strip at 20 per row");
             }
         }
+    }
+
+    /// The game's backpack is 576 px wide and fits exactly 20 page buttons per row,
+    /// so 80 pages occupy four rows. A 34 px minimum button only fitted 15 and made
+    /// 80 pages wrap to six rows.
+    #[test]
+    fn page_strip_matches_game_metrics() {
+        use super::pager_layout;
+        let (per_row, rows) = pager_layout(80, 576.0);
+        assert_eq!(per_row, 20);
+        assert_eq!(rows, 4);
     }
 }

@@ -374,6 +374,8 @@ mod tests {
 
     fn item(id: u64, position: u32) -> crate::inventory::Item {
         crate::inventory::Item {
+            equipped: Vec::new(),
+            is_new: false,
             id,
             position,
             inventory: if position == 0 { 0 } else { 0x8000_0000 | position },

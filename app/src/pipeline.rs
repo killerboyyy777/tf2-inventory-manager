@@ -62,10 +62,16 @@ pub struct ItemView {
     /// custom decal id (Conscientious Objector, Flair): attributes 152 + 227 hold the two
     /// halves of the UGC file id
     pub decal: Option<u64>,
+    /// (class, slot) pairs the item is equipped on, straight from the GC
+    pub equipped: Vec<(u32, u32)>,
+    /// the GC's "new item" bit (inventory token bit 30)
+    pub is_new: bool,
 }
 
-/// The wear name a decorated weapon shows in game.
-pub fn wear_name(item: &crate::inventory::Item, schema: &Schema) -> String {
+/// The wear bucket (1..5, Factory New .. Battle Scarred) of a decorated item, if it
+/// carries wear at all. This is the single source for the wear name, the tooltip and
+/// the icon URL.
+pub fn wear_name(item: &crate::inventory::Item, schema: &Schema) -> Option<u32> {
     // 835 is a taunt invisibility attribute in items_game.txt, not wear. Valve's
     // names are in the schema, with the numeric defaults kept as a fallback.
     let wear_id = schema
@@ -78,23 +84,25 @@ pub fn wear_name(item: &crate::inventory::Item, schema: &Schema) -> String {
         .get("set_item_texture_wear")
         .copied()
         .unwrap_or(725);
-    let Some(bits) = item
+    let bits = item
         .attributes
         .iter()
         .find(|(a, _)| *a == wear_id)
         .or_else(|| item.attributes.iter().find(|(a, _)| *a == applied_id))
-        .map(|(_, v)| *v)
-    else {
-        return String::new();
-    };
-    match wear_bucket(bits) {
-        1 => "Factory New",
-        2 => "Minimal Wear",
-        3 => "Field-Tested",
-        4 => "Well-Worn",
-        _ => "Battle Scarred",
+        .map(|(_, v)| *v)?;
+    Some(wear_bucket(bits))
+}
+
+/// The game's name for a wear bucket.
+pub fn wear_label(bucket: Option<u32>) -> &'static str {
+    match bucket {
+        Some(1) => "Factory New",
+        Some(2) => "Minimal Wear",
+        Some(3) => "Field-Tested",
+        Some(4) => "Well-Worn",
+        Some(_) => "Battle Scarred",
+        None => "",
     }
-    .to_string()
 }
 
 /// TF2 wear goes Factory New .. Battle Scarred; scrap.tf numbers them 1..5.
@@ -134,6 +142,9 @@ pub struct Plan {
     pub desired: BTreeMap<u32, u64>,
     pub moves: Vec<Move>,
     pub notes: Vec<String>,
+    /// Every definition a paint kit can be applied to, as (defindex, display name),
+    /// sorted by name. Schema-driven, so definitions the player does not own are included.
+    pub paint_targets: Vec<(u32, String)>,
 }
 
 /// Steam ships the localization as UTF-16LE. English is always installed, and it is what we
@@ -461,13 +472,17 @@ pub fn build(session: &mut Session) -> Result<Plan> {
                         }
                         patched += 1;
                     }
-                    // Steam's tags win for trade/market: its community page is what the
-                    // game and the user see ("Tradable, Not Marketable" on a plain weapon)
+                    // The GC's own flags win; Steam's community tags only fill in what
+                    // the GC did not say ("Tradable, Not Marketable" on a plain weapon)
                     if let Some(v) = e.tradable {
-                        c.tradable = Some(v);
+                        if c.tradable.is_none() {
+                            c.tradable = Some(v);
+                        }
                     }
                     if let Some(v) = e.marketable {
-                        c.marketable = Some(v);
+                        if c.marketable.is_none() {
+                            c.marketable = Some(v);
+                        }
                     }
                     if !e.icon_url.is_empty() {
                         // kept for every item: the UI falls back to it when the
@@ -567,45 +582,43 @@ pub fn build(session: &mut Session) -> Result<Plan> {
                 .attributes
                 .iter()
                 .find(|(def, _)| *def == 834)
-                .map(|(_, v)| *v);
+                .map(|(_, v)| *v)
+                // war paint items carry it on the definition instead
+                .or_else(|| c.def.and_then(|d| d.paintkit));
             let warpaint_def = paintkit.and_then(|pk| schema.warpaint_defindex(pk));
             let grade = schema
                 .paint_grade(c.item.def_index)
                 .or_else(|| paintkit.and_then(|pk| schema.paint_grade_for_paintkit(pk)))
                 .map(|g| g.to_string());
             let skin = paintkit.and_then(crate::schema::paintkit_name);
-            // The cell shows the paint, like the backpack does; the weapon type is in the
-            // tooltip and stays searchable through `weapon`.
+            // One wear bucket drives the name, the tooltip and both icon URLs.
+            let wear = wear_name(c.item, &schema);
+            let base_name = c
+                .def
+                .map(|d| schema.base_name(d))
+                .unwrap_or_else(|| c.name.clone());
+            // The game composes "<Paintkit> <BaseItemName> (<Wear>)" for decorated items.
             let name = match skin {
-                Some(kit) => kit.to_string(),
+                Some(kit) => {
+                    let mut name = format!("{kit} {base_name}");
+                    if wear.is_some() {
+                        name.push_str(&format!(" ({})", wear_label(wear)));
+                    }
+                    name
+                }
                 None => c.name.clone(),
             };
+            let strange_rank = crate::rules::attr_value(c.item, attrs.kill_eater)
+                .and_then(|kills| schema.strange_rank(kills));
             // Decorated weapons: scrap.tf publishes a render of the actual painted weapon,
             // keyed by weapon, paintkit, wear and style. Valve ships no such image - the
             // game renders the model live - so this is the closest thing to the backpack.
-            // wear lives in `texture_wear_default` (749), stored as a float
-            let wear_id = schema
-                .attributes
-                .get("texture_wear_default")
-                .copied()
-                .unwrap_or(749);
-            let applied_wear_id = schema
-                .attributes
-                .get("set_item_texture_wear")
-                .copied()
-                .unwrap_or(725);
-            let wear = c
-                .item
-                .attributes
-                .iter()
-                .find(|(d, _)| *d == wear_id)
-                .or_else(|| c.item.attributes.iter().find(|(d, _)| *d == applied_wear_id))
-                .map(|(_, bits)| wear_bucket(*bits))
-                .unwrap_or(1);
             let icon_url = match (paintkit, warpaint_def) {
                 (Some(kit), Some(_)) => format!(
                     "https://scrap.tf/img/items/warpaint/{}_{}_{}_0.png",
-                    c.item.def_index, kit, wear
+                    c.item.def_index,
+                    kit,
+                    wear.unwrap_or(1)
                 ),
                 _ => community_icons
                     .get(&c.item.id)
@@ -616,22 +629,33 @@ pub fn build(session: &mut Session) -> Result<Plan> {
             let icon_url_alt = if warpaint_def.is_some() {
                 format!(
                     "https://scrap.tf/img/items/warpaint/{}_{}_{}_0.png",
-                    c.item.def_index, paintkit.unwrap_or(0), wear
+                    c.item.def_index,
+                    paintkit.unwrap_or(0),
+                    wear.unwrap_or(1)
                 )
             } else {
                 String::new()
             };
+            let style_icon = c
+                .def
+                .and_then(|d| schema.style_image(d, c.item.style))
+                .map(str::to_string);
             ItemView {
             pos: c.item.position,
             id: c.item.id,
             defindex: c.item.def_index,
             // a name tag replaces the title outright, quoted the way the game prints it
             name: if c.item.custom_name.trim().is_empty() {
-                qualified_name(&name_with_series(&name, c.kind, c.item), c.quality, c.item)
+                qualified_name(
+                    &name_with_series(&name, c.kind, c.item),
+                    c.quality,
+                    c.item,
+                    strange_rank.as_deref(),
+                )
             } else {
                 format!("\"{}\"", c.item.custom_name.trim())
             },
-            weapon: c.name.clone(),
+            weapon: if skin.is_some() { base_name.clone() } else { c.name.clone() },
             quality: c.quality,
             level: c.item.level,
             slot: c.slot.clone(),
@@ -650,23 +674,20 @@ pub fn build(session: &mut Session) -> Result<Plan> {
             tradable: c.tradable,
             marketable: c.marketable,
             info: info_lines(&schema, c.item, &attrs, c.def),
-            wear: wear_name(c.item, &schema),
-            strange_rank: (c.item.quality == crate::rules::QUALITY_STRANGE)
-                .then(|| {
-                    crate::rules::attr_value(c.item, attrs.kill_eater)
-                        .map(|k| schema.strange_rank(k))
-                        .unwrap_or(None)
-                })
-                .flatten(),
+            wear: wear_label(wear).to_string(),
+            strange_rank,
             uses: c.item.quantity,
             icon: if warpaint_def.is_some() {
                 String::new() // no VPK texture for a painted weapon
             } else {
-                c.def.map(|d| d.image_inventory.clone()).unwrap_or_default()
+                style_icon
+                    .or_else(|| c.def.map(|d| d.image_inventory.clone()))
+                    .unwrap_or_default()
             },
             icon_url,
             icon_url_alt,
-            desc: c.def.map(|d| schema.description(d)).unwrap_or_default(),
+            // a custom description replaces the schema's, quoted like the game
+            desc: item_description(&schema, c.def, c.item),
             grade,
             paintkit,
             decal: {
@@ -679,6 +700,8 @@ pub fn build(session: &mut Session) -> Result<Plan> {
                     _ => None,
                 }
             },
+            equipped: c.item.equipped.clone(),
+            is_new: c.item.is_new,
             }
         })
         .collect();
@@ -703,6 +726,7 @@ pub fn build(session: &mut Session) -> Result<Plan> {
         desired,
         moves,
         notes,
+        paint_targets: schema.paint_targets(),
     })
 }
 
@@ -710,15 +734,25 @@ pub fn build(session: &mut Session) -> Result<Plan> {
 
 
 
-/// The name the game prints: quality prefixes the item ("Strange Scattergun", "Unusual Team
-/// Captain"), and australium / festivized modify it too.
-fn qualified_name(name: &str, quality: u32, item: &crate::inventory::Item) -> String {
-    let has = |idx: u32| item.attributes.iter().any(|(d, v)| *d == idx && *v != 0);
-    let mut out = name.to_string();
-    if has(2027) {
-        out = format!("Australium {out}");
+/// The single description the tooltip shows. A custom description replaces the schema's,
+/// quoted the way the game prints it; it is never appended to it.
+fn item_description(
+    schema: &Schema,
+    def: Option<&crate::schema::ItemDef>,
+    item: &crate::inventory::Item,
+) -> String {
+    let custom = item.custom_desc.trim();
+    if !custom.is_empty() {
+        return format!("\"{custom}\"");
     }
-    let prefix = match quality {
+    def.map(|d| schema.description(d)).unwrap_or_default()
+}
+
+/// The quality word the game puts in front of an item name. A paintkit item never says
+/// "Decorated": its rarity line carries the grade instead.
+fn quality_prefix(quality: u32, item: &crate::inventory::Item) -> &'static str {
+    let has_paintkit = item.attributes.iter().any(|(d, _)| *d == 834);
+    match quality {
         1 => "Genuine",
         3 => "Vintage",
         5 => "Unusual",
@@ -728,32 +762,107 @@ fn qualified_name(name: &str, quality: u32, item: &crate::inventory::Item) -> St
         11 => "Strange",
         13 => "Haunted",
         14 => "Collector's",
-        15 => "Decorated",
+        15 if !has_paintkit => "Decorated",
         _ => "",
-    };
-    if !prefix.is_empty() && !out.starts_with(prefix) {
-        out = format!("{prefix} {out}");
     }
-    // "Festivized" sits outside the quality in the game's own wording
+}
+
+/// Killstreak prefix for a tier (1 killstreak, 2 specialized, 3 professional).
+fn killstreak_prefix(tier: u32) -> Option<&'static str> {
+    match tier {
+        1 => Some("Killstreak"),
+        2 => Some("Specialized Killstreak"),
+        3 => Some("Professional Killstreak"),
+        _ => None,
+    }
+}
+
+/// The name the game prints, in the game's own order:
+/// `[Quality][Festivized][Killstreak][Australium][Duck] Base[ Series #N][ #craft]`.
+///
+/// A strange rank replaces the "Strange" quality word ("Hale's Own Rocket Launcher");
+/// for Strange Unusual and friends the rank goes *before* the quality.
+fn qualified_name(
+    name: &str,
+    quality: u32,
+    item: &crate::inventory::Item,
+    strange_rank: Option<&str>,
+) -> String {
+    let has = |idx: u32| item.attributes.iter().any(|(d, v)| *d == idx && *v != 0);
+    let value = |idx: u32| {
+        item.attributes
+            .iter()
+            .find(|(d, _)| *d == idx)
+            .map(|(_, v)| attr_number(*v))
+    };
+    let mut parts: Vec<String> = Vec::new();
+
+    let prefix = quality_prefix(quality, item);
+    match strange_rank {
+        // the rank IS the quality word for plain strange items
+        Some(rank) if quality == crate::rules::QUALITY_STRANGE => parts.push(rank.to_string()),
+        Some(rank) => {
+            parts.push(rank.to_string());
+            if !prefix.is_empty() {
+                parts.push(prefix.to_string());
+            }
+        }
+        None if !prefix.is_empty() => parts.push(prefix.to_string()),
+        None => {}
+    }
+
     if has(2053) {
-        out = format!("Festivized {out}");
+        parts.push("Festivized".to_string());
+    }
+    // The game promotes a killstreak to professional/specialized when the eye or
+    // sheen attribute is present, even if the tier attribute lags behind.
+    let mut tier = value(2025).unwrap_or(0);
+    if has(2013) {
+        tier = 3;
+    } else if has(2014) {
+        tier = 2;
+    }
+    if let Some(killstreak) = killstreak_prefix(tier) {
+        parts.push(killstreak.to_string());
+    }
+    if has(2027) {
+        parts.push("Australium".to_string());
+    }
+    // Duck Journal rank prefix
+    if value(701).unwrap_or(0) > 0 {
+        parts.push("Duck".to_string());
+    }
+
+    parts.push(name.to_string());
+    let mut out = parts.join(" ");
+
+    // craft numbers are only shown for the first 100 of a def, like the game
+    if let Some(n) = value(229) {
+        if n > 0 && n <= 100 {
+            out.push_str(&format!(" #{n}"));
+        }
     }
     out
 }
 
 /// Crates all share one schema name ("Mann Co. Supply Crate"); the game shows the series
-/// too, which the item carries as attribute 187.
+/// too, as " Series #N" (attribute 187, or "series number" 2031).
 fn name_with_series(name: &str, kind: Kind, item: &crate::inventory::Item) -> String {
     if kind != Kind::Crate || name.contains('#') {
         return name.to_string();
     }
-    let series = item
-        .attributes
-        .iter()
-        .find(|(d, _)| *d == 187)
-        .map(|(_, v)| *v);
-    match series {
-        Some(n) if n > 0 => format!("{name} #{n}"),
+    let value = |idx: u32| {
+        item.attributes
+            .iter()
+            .find(|(d, _)| *d == idx)
+            .map(|(_, v)| attr_number(*v))
+    };
+    // some crates are self-describing and carry a hidden series
+    if value(744).unwrap_or(0) != 0 {
+        return name.to_string();
+    }
+    match value(187).or_else(|| value(2031)) {
+        Some(n) if n > 0 => format!("{name} Series #{n}"),
         _ => name.to_string(),
     }
 }
@@ -803,28 +912,162 @@ fn killstreaker_name(schema: &Schema, value: u32) -> Option<String> {
     None
 }
 
-/// The lines TF2 prints under an item's name in the backpack tooltip, in the order the game
-/// uses: level + type, then Halloween spells, killstreak state, then strange counters.
+/// TF2 class id -> name, as `equipped_state` numbers them.
+pub fn class_name(id: u32) -> &'static str {
+    match id {
+        1 => "Scout",
+        2 => "Soldier",
+        3 => "Pyro",
+        4 => "Demoman",
+        5 => "Heavy",
+        6 => "Engineer",
+        7 => "Medic",
+        8 => "Sniper",
+        9 => "Spy",
+        _ => "",
+    }
+}
+
+/// Loadout slot id -> name, as `equipped_state` numbers them.
+pub fn equip_slot_name(id: u32) -> &'static str {
+    match id {
+        0 => "Primary",
+        1 => "Secondary",
+        2 => "Melee",
+        _ => "",
+    }
+}
+
+/// The lines TF2 prints under an item's name in the backpack tooltip, in the game's order:
+/// level + type (or the rarity line), style / paint / holiday, spells, killstreak, strange
+/// counters, the generic attribute list, collection / set / loot list, then the flags.
 pub fn info_lines(
     schema: &Schema,
     item: &crate::inventory::Item,
     attrs: &rules::AttrIds,
     def: Option<&crate::schema::ItemDef>,
 ) -> Vec<String> {
-    let mut out = Vec::new();
+    use std::collections::HashSet;
+
+    let mut out: Vec<String> = Vec::new();
     let attr = |idx: Option<u32>| -> Option<u32> {
         let idx = idx?;
         item.attributes.iter().find(|(d, _)| *d == idx).map(|(_, v)| *v)
     };
+    // The GC only sends per-item attributes; "cannot trade" and friends are often baked
+    // into the definition's static_attrs instead.
+    let def_attr = |idx: u32| -> Option<u32> {
+        attr(Some(idx)).or_else(|| def.and_then(|d| d.static_attrs.get(&idx).copied()))
+    };
+    let has = |idx: u32| def_attr(idx).is_some_and(|v| v != 0);
 
-    // "Level 1 Sniper Rifle"
-    let type_name = def
-        .map(|d| schema.display_type(d))
-        .unwrap_or_default();
-    if type_name.is_empty() {
-        out.push(format!("LEVEL {}", item.level));
+    let paintkit = def_attr(834);
+    // Rarity is a paintkit property in the game (ordinary cosmetics have no rarity on
+    // their definition), so only paint items get the grade line.
+    let grade = if paintkit.is_some() {
+        paintkit
+            .and_then(|pk| schema.paint_grade_for_paintkit(pk))
+            .or_else(|| def.and_then(|d| schema.paint_grade(d.defindex)))
+            .map(str::to_string)
     } else {
-        out.push(format!("LEVEL {} {}", item.level, type_name.to_uppercase()));
+        None
+    };
+    let strange_rank = attrs
+        .kill_eater
+        .and_then(|id| attr(Some(id)))
+        .and_then(|kills| schema.strange_rank(kills));
+    let wear = wear_name(item, schema);
+
+    // "Level 1 Sniper Rifle" - the game drops it for paintkit items, items with a
+    // rarity line, and strange items (whose rank line replaces it).
+    if paintkit.is_none() && grade.is_none() && strange_rank.is_none() {
+        let type_name = def
+            .map(|d| schema.display_type(d))
+            .unwrap_or_default();
+        if type_name.is_empty() {
+            out.push(format!("LEVEL {}", item.level));
+        } else {
+            out.push(format!("LEVEL {} {}", item.level, type_name.to_uppercase()));
+        }
+    }
+
+    // rarity line for war paints / decorated weapons: "Commando Grade Scattergun (Factory New)"
+    if let Some(grade) = &grade {
+        let type_name = def
+            .map(|d| schema.display_type(d))
+            .unwrap_or_default();
+        let rarity = schema.rarity_name(grade);
+        let line = match wear {
+            Some(_) => format!("{rarity} Grade {type_name} ({})", wear_label(wear)),
+            None => format!("{rarity} Grade {type_name}"),
+        };
+        out.push(line.trim().replace("  ", " "));
+    }
+
+    // style: "Style: Gem Only"
+    if let Some(d) = def {
+        if let Some(style) = schema.style_name(d, item.style) {
+            let line = schema
+                .token("Econ_Style_Desc")
+                .map(|t| t.replace("%s1", &style))
+                .unwrap_or_else(|| format!("Style: {style}"));
+            out.push(line);
+        }
+    }
+
+    // paint colour (attributes 142 / 261), resolved through the paint can definitions
+    for id in [142u32, 261] {
+        if let Some(raw) = def_attr(id) {
+            if let Some(name) = schema.paint_color_name(raw) {
+                let line = schema
+                    .token("Econ_Paint_Name")
+                    .map(|t| t.replace("%s1", &name))
+                    .unwrap_or_else(|| format!("Paint Color: {name}"));
+                out.push(line);
+            }
+        }
+    }
+
+    // holiday restriction, from the definition: "Holiday Restriction: Halloween / Full Moon"
+    if let Some(d) = def {
+        if !d.holiday_restriction.is_empty() {
+            let key = format!("Econ_holiday_restriction_{}", d.holiday_restriction);
+            out.push(schema.token(&key).cloned().unwrap_or_else(|| {
+                format!(
+                    "Holiday Restriction: {}",
+                    d.holiday_restriction.replace('_', " ")
+                )
+            }));
+        }
+    }
+
+    // equipped state: "Equipped: Scout Primary"
+    for (class, slot) in &item.equipped {
+        let class_label = match class_name(*class) {
+            "" => format!("Class {class}"),
+            name => name.to_string(),
+        };
+        let slot_label = match equip_slot_name(*slot) {
+            "" => format!("Slot {slot}"),
+            name => name.to_string(),
+        };
+        out.push(format!("Equipped: {class_label} {slot_label}"));
+    }
+
+    // unusual effect (attribute 134): "Unusual Effect: Burning Flames"
+    if let Some(raw) = def_attr(134) {
+        let stored = schema
+            .attribute_def(134)
+            .map(|d| d.stored_as_integer)
+            .unwrap_or(false);
+        let index = if stored { raw } else { f32::from_bits(raw) as u32 };
+        if let Some(name) = schema.particle_effect_name(index) {
+            let line = schema
+                .token("Attrib_AttachedParticle")
+                .map(|t| t.replace("%s1", &name))
+                .unwrap_or_else(|| format!("Unusual Effect: {name}"));
+            out.push(line.replace('★', "").trim().to_string());
+        }
     }
 
     // Halloween spells (1004 - 1009). The game names the spell itself; the schema only
@@ -895,6 +1138,12 @@ pub fn info_lines(
                 _ => "COUNT".to_string(),
             });
         out.push(format!("{label}: {}", thousands(n)));
+
+        // strange decorated weapons carry the StatTrak module in the model
+        if paintkit.is_some() && attr(Some(719)).is_some() {
+            let rank = schema.strange_rank(n).unwrap_or_else(|| "Strange".to_string());
+            out.push(format!("{rank} Stat Clock Attached"));
+        }
     }
 
     // strange parts: the part's own defindex plus how much it has counted
@@ -920,11 +1169,167 @@ pub fn info_lines(
         out.push(format!("{short}: {}", thousands(count)));
     }
 
-    // a description tag's text, quoted exactly as the game shows it
-    let desc = item.custom_desc.trim();
-    if !desc.is_empty() {
-        out.push(format!("\"{desc}\""));
+    // Every other visible attribute, with the schema's own description string. The
+    // ones already printed above are skipped, exactly like the game's handled cases.
+    let mut handled: HashSet<u32> = HashSet::new();
+    handled.extend([
+        134u32, 142, 153, 186, 187, 195, 211, 214, 228, 261, 292, 449, 701, 719, 725, 744,
+        749, 834, 1004, 2013, 2014, 2025, 2027, 2028, 2031, 2053,
+    ]);
+    for idx in attrs.spell_attrs.iter().flatten() {
+        handled.insert(*idx);
     }
+    for (count, part) in attrs.strange_parts {
+        if let Some(id) = count {
+            handled.insert(id);
+        }
+        if let Some(id) = part {
+            handled.insert(id);
+        }
+    }
+    if let Some(id) = attrs.kill_eater {
+        handled.insert(id);
+    }
+    if let Some(id) = attrs.kill_eater_score {
+        handled.insert(id);
+    }
+    if let Some(id) = attrs.killstreak_tier {
+        handled.insert(id);
+    }
+    if let Some(id) = attrs.marketable {
+        handled.insert(id);
+    }
+    if let Some(id) = attrs.cannot_trade {
+        handled.insert(id);
+    }
+    if let Some(id) = attrs.cannot_craft {
+        handled.insert(id);
+    }
+    if let Some(id) = attrs.always_tradable {
+        handled.insert(id);
+    }
+    if let Some(id) = attrs.tradable_after {
+        handled.insert(id);
+    }
+    if let Some(id) = attrs.halloween_item {
+        handled.insert(id);
+    }
+
+    let mut generic: Vec<(u32, u32, String)> = Vec::new(); // (effect type, attr id, line)
+    for (id, raw) in &item.attributes {
+        if handled.contains(id) {
+            continue;
+        }
+        let Some(attribute) = schema.attribute_def(*id) else { continue };
+        if attribute.hidden {
+            continue;
+        }
+        if let Some(line) = schema.attribute_description(attribute, *raw) {
+            generic.push((attribute.effect_type, *id, line));
+        }
+    }
+    // the game's order: neutral, positive, negative, then by attribute index
+    generic.sort_by_key(|(effect, id, _)| (*effect, *id));
+    for (_, _, line) in generic {
+        out.push(line);
+    }
+
+    // account-id attributes: gift giver and maker's mark (the persona name is not
+    // available offline, so the account id is shown)
+    if let Some(id) = def_attr(186) {
+        let line = schema
+            .token("Attrib_GifterAccountID")
+            .map(|t| t.replace("%s1", &id.to_string()))
+            .unwrap_or_else(|| format!("Gift from: {id}"));
+        out.push(line.trim().to_string());
+    }
+    if let Some(id) = def_attr(228) {
+        let line = schema
+            .token("Attrib_MakersMark")
+            .map(|t| t.replace("%s1", &id.to_string()))
+            .unwrap_or_else(|| format!("Crafted by {id}"));
+        out.push(line.trim().to_string());
+    }
+
+    // collection, item set and loot list, with this item marked
+    if let Some(d) = def {
+        if let Some(collection) = schema.collection_of(d) {
+            out.push(schema.item_name_for_entry(&collection.name));
+            for entry in &collection.items {
+                let mark = if schema.entry_matches_def(entry, d) { ">> " } else { "" };
+                out.push(format!("{mark}{}", schema.item_name_for_entry(entry)));
+            }
+        }
+        let display = schema.display(d);
+        if let Some(set) = schema.item_set_of(d, &display) {
+            out.push(schema.item_name_for_entry(&set.name));
+            for entry in &set.items {
+                let mark = if entry == &display || schema.entry_matches_def(entry, d) {
+                    ">> "
+                } else {
+                    ""
+                };
+                out.push(format!("{mark}{}", schema.item_name_for_entry(entry)));
+            }
+        }
+        if !d.loot_list.is_empty() {
+            if let Some(entries) = schema.loot_list(&d.loot_list) {
+                out.push(format!("Loot List: {}", d.loot_list));
+                for entry in entries {
+                    let mark = if schema.entry_matches_def(entry, d) { ">> " } else { "" };
+                    out.push(format!("{mark}{}", schema.item_name_for_entry(entry)));
+                }
+            }
+        }
+    }
+
+    // Flags last, like the game: limited uses, in use, trade/craft state.
+    let unlimited = schema
+        .attr("unlimited quantity")
+        .and_then(|id| attr(Some(id)));
+    let is_tool = def.map(|d| d.is_tool()).unwrap_or(false);
+    if unlimited.is_none() && item.quantity > 0 && (is_tool || item.quantity > 1) {
+        let line = schema
+            .token("Attrib_LimitedUse")
+            .map(|t| t.replace("%s1", &item.quantity.to_string()))
+            .unwrap_or_else(|| format!("This is a limited use item. Uses: {}", item.quantity));
+        out.push(line);
+    }
+    if item.in_use {
+        out.push(
+            schema
+                .token("Attrib_InUse")
+                .cloned()
+                .unwrap_or_else(|| "Currently In Use".to_string()),
+        );
+    }
+    let cannot_trade = has(attrs.cannot_trade.unwrap_or(153));
+    let cannot_craft = has(attrs.cannot_craft.unwrap_or(449));
+    let flag_line = if cannot_trade && cannot_craft {
+        schema
+            .token("Attrib_CannotTradeOrCraft")
+            .cloned()
+            .unwrap_or_else(|| "Not Tradable, Marketable, or Usable in Crafting".to_string())
+    } else if cannot_trade {
+        schema
+            .token("Attrib_CannotTrade")
+            .cloned()
+            .unwrap_or_else(|| "Not Tradable or Marketable".to_string())
+    } else if cannot_craft {
+        schema
+            .token("Attrib_CannotCraft")
+            .cloned()
+            .unwrap_or_else(|| "Not Usable in Crafting".to_string())
+    } else {
+        String::new()
+    };
+    if !flag_line.is_empty() {
+        out.push(flag_line);
+    }
+
+    // no duplicates and no blank lines: a tooltip is a list of distinct facts
+    let mut seen = HashSet::new();
+    out.retain(|line| !line.trim().is_empty() && seen.insert(line.clone()));
     out
 }
 
@@ -1015,6 +1420,8 @@ mod info_tests {
             custom_name: String::new(),
             custom_desc: String::new(),
             attributes: attrs,
+            equipped: Vec::new(),
+            is_new: false,
         }
     }
 
@@ -1034,8 +1441,8 @@ mod info_tests {
         println!("{lines:#?}");
 
         assert!(
-            lines.first().map(|l| l.starts_with("LEVEL 1 ")).unwrap_or(false),
-            "first line is the level line: {lines:?}"
+            !lines.iter().any(|l| l.starts_with("LEVEL")),
+            "a strange rank line replaces the level line: {lines:?}"
         );
         assert!(
             lines.iter().any(|l| l == "KILLS: 1,234"),
@@ -1047,10 +1454,10 @@ mod info_tests {
         );
     }
 
-    /// A custom name is the item's title (built in `build`), so the tooltip body must not
-    /// repeat it; a description tag's text is quoted there instead.
+    /// A custom description replaces the schema description (it is not appended), and is
+    /// quoted the way the game prints it. A custom name belongs in the title only.
     #[test]
-    fn a_custom_description_is_quoted_in_the_body() {
+    fn a_custom_description_replaces_the_schema_description() {
         let Ok(schema) = load_cached_schema() else {
             return;
         };
@@ -1058,10 +1465,12 @@ mod info_tests {
         let mut item = raw(14, 1, vec![]);
         item.custom_name = "Classfied".into();
         item.custom_desc = "Why is the pistol fully automatic?".into();
+        let desc = item_description(&schema, schema.get(14), &item);
+        assert_eq!(desc, "\"Why is the pistol fully automatic?\"");
         let lines = info_lines(&schema, &item, &attrs, schema.get(14));
         assert!(
-            lines.contains(&"\"Why is the pistol fully automatic?\"".to_string()),
-            "{lines:?}"
+            !lines.iter().any(|l| l.contains("Why is the pistol fully automatic?")),
+            "the description is a field, not an info line: {lines:?}"
         );
         assert!(
             !lines.iter().any(|l| l == "\"Classfied\""),
@@ -1108,7 +1517,7 @@ mod info_tests {
         assert!(got.contains(&"5000 = Scrap Metal".to_string()), "{got:?}");
     }
 
-    /// Crates keep their series: "Mann Co. Supply Crate #83", not just the generic name.
+    /// Crates keep their series in the game's own words: "Mann Co. Supply Crate Series #83".
     #[test]
     fn crates_carry_their_series_number() {
         let Ok(schema) = load_cached_schema() else {
@@ -1118,11 +1527,14 @@ mod info_tests {
         let crate_item = raw(5022, 1, vec![(187, 83)]);
         let c = rules::classify(&crate_item, &schema, &attrs);
         let name = name_with_series(&c.name, c.kind, &crate_item);
-        assert_eq!(name, "Mann Co. Supply Crate #83");
+        assert_eq!(name, "Mann Co. Supply Crate Series #83");
         // a crate with no series keeps the plain name
         let plain = raw(5022, 1, vec![]);
         let c = rules::classify(&plain, &schema, &attrs);
         assert!(!name_with_series(&c.name, c.kind, &plain).contains('#'));
+        // "hide crate series number" suppresses it
+        let hidden = raw(5022, 1, vec![(187, 83), (744, 1)]);
+        assert_eq!(name_with_series("Mann Co. Supply Crate", Kind::Crate, &hidden), "Mann Co. Supply Crate");
     }
 
     /// Audit every def the schema knows and list names that do not look like the game's.
@@ -1153,27 +1565,51 @@ mod info_tests {
         }
     }
 
-    /// The name has to read like the game: quality up front, australium and festivized too.
+    /// The name has to read like the game:
+    /// `[Quality][Festivized][Killstreak][Australium][Duck] Base[ Series #N][ #craft]`.
     #[test]
     fn names_carry_the_game_prefixes() {
         let strange = raw(13, 1, vec![]);
-        assert_eq!(qualified_name("Scattergun", 11, &strange), "Strange Scattergun");
+        assert_eq!(qualified_name("Scattergun", 11, &strange, None), "Strange Scattergun");
         let unusual = raw(13, 1, vec![]);
-        assert_eq!(qualified_name("Team Captain", 5, &unusual), "Unusual Team Captain");
+        assert_eq!(qualified_name("Team Captain", 5, &unusual, None), "Unusual Team Captain");
         let plain = raw(13, 1, vec![]);
-        assert_eq!(qualified_name("Scattergun", 6, &plain), "Scattergun");
-        let australium = raw(13, 1, vec![(2027, 1)]);
+        assert_eq!(qualified_name("Scattergun", 6, &plain, None), "Scattergun");
+
+        // the strange rank replaces the "Strange" quality word
         assert_eq!(
-            qualified_name("Rocket Launcher", 11, &australium),
-            "Strange Australium Rocket Launcher"
+            qualified_name("Rocket Launcher", 11, &strange, Some("Hale's Own")),
+            "Hale's Own Rocket Launcher"
         );
-        let festivized = raw(13, 1, vec![(2053, 1)]);
+        // Strange Unusual: the rank goes before the quality
         assert_eq!(
-            qualified_name("Scattergun", 11, &festivized),
-            "Festivized Strange Scattergun"
+            qualified_name("Team Captain", 5, &unusual, Some("Hale's Own")),
+            "Hale's Own Unusual Team Captain"
         );
-        // already prefixed names are left alone
-        assert_eq!(qualified_name("Strange Scattergun", 11, &plain), "Strange Scattergun");
+
+        // the game's order: quality, festivized, killstreak, australium
+        let stacked = raw(13, 1, vec![(2027, 1), (2053, 1), (2025, 3)]);
+        assert_eq!(
+            qualified_name("Scattergun", 11, &stacked, None),
+            "Strange Festivized Professional Killstreak Australium Scattergun"
+        );
+        // sheen/eyes attributes promote the tier
+        let specialized = raw(13, 1, vec![(2014, 1)]);
+        assert_eq!(
+            qualified_name("Scattergun", 11, &specialized, None),
+            "Strange Specialized Killstreak Scattergun"
+        );
+
+        // a paintkit item never says "Decorated"
+        let painted = raw(13, 1, vec![(834, 1)]);
+        assert_eq!(qualified_name("Scattergun", 15, &painted, None), "Scattergun");
+
+        // craft numbers are a suffix, after the series
+        let crafted = raw(13, 1, vec![(229, 5)]);
+        assert_eq!(qualified_name("Scattergun", 6, &crafted, None), "Scattergun #5");
+        // ... but only for the first 100
+        let late = raw(13, 1, vec![(229, 101)]);
+        assert_eq!(qualified_name("Scattergun", 6, &late, None), "Scattergun");
     }
 
     /// Real-data name audit: every def in the live bag (dump.json) must have a sane name.
@@ -1371,6 +1807,8 @@ mod info_tests {
             custom_name: String::new(),
             custom_desc: String::new(),
             attributes: attrs,
+            equipped: Vec::new(),
+            is_new: false,
         }
     }
 
@@ -1441,4 +1879,135 @@ mod info_tests {
         assert!(lines.iter().any(|l| l == "ÜBERS: 42"), "{lines:?}");
     }
 
+    fn load_tokens(schema: &mut Schema) {
+        let tokens = r#"
+        "lang"
+        {
+            "Tokens"
+            {
+                "Attrib_Neutral" "neutral %s1"
+                "Attrib_Positive" "positive %s1"
+                "Attrib_Negative" "negative %s1"
+                "Econ_Paint_Name" "Paint Color: %s1"
+                "Econ_Style_Desc" "Style: %s1"
+                "Attrib_GifterAccountID" "Gift from: %s1"
+                "Attrib_MakersMark" "Crafted by %s1"
+            }
+        }
+        "#;
+        schema.load_tokens_bytes(tokens.as_bytes()).unwrap();
+    }
+
+    /// A generic visible attribute renders from the schema's own description string,
+    /// with %s1 filled by the formatted value.
+    #[test]
+    fn generic_positive_attribute_renders() {
+        let Ok(schema) = load_cached_schema() else { return };
+        let attrs = rules::AttrIds::from_schema(&schema);
+        // damage bonus (2) = +25%: 1.25 as float bits
+        let item = raw(13, 1, vec![(2, 1.25f32.to_bits())]);
+        let lines = info_lines(&schema, &item, &attrs, schema.get(13));
+        println!("{lines:#?}");
+        assert!(
+            lines.iter().any(|l| l.contains("damage bonus") && l.contains("25")),
+            "the positive attribute line is missing: {lines:?}"
+        );
+    }
+
+    /// The game prints neutral attributes first, then positive, then negative,
+    /// regardless of the order the GC sent them in.
+    #[test]
+    fn generic_attributes_sort_neutral_positive_negative() {
+        let text = r##"
+        "items_game"
+        {
+            "items" { }
+            "attributes"
+            {
+                "10" { "name" "neutral test" "description_string" "#Attrib_Neutral" "description_format" "value_is_additive" "hidden" "0" "effect_type" "neutral" "stored_as_integer" "0" }
+                "20" { "name" "positive test" "description_string" "#Attrib_Positive" "description_format" "value_is_additive" "hidden" "0" "effect_type" "positive" "stored_as_integer" "0" }
+                "30" { "name" "negative test" "description_string" "#Attrib_Negative" "description_format" "value_is_additive" "hidden" "0" "effect_type" "negative" "stored_as_integer" "0" }
+            }
+        }
+        "##;
+        let mut schema = Schema::from_text(text).unwrap();
+        load_tokens(&mut schema);
+        let attrs = rules::AttrIds::from_schema(&schema);
+        // deliberately reversed input order
+        let item = raw(13, 1, vec![(30, 3), (20, 2), (10, 1)]);
+        let lines = info_lines(&schema, &item, &attrs, None);
+        println!("{lines:#?}");
+        let pos = |needle: &str| lines.iter().position(|l| l.starts_with(needle)).unwrap();
+        assert!(pos("neutral") < pos("positive"), "{lines:?}");
+        assert!(pos("positive") < pos("negative"), "{lines:?}");
+    }
+
+    /// Equipped state from the GC becomes a readable tooltip line.
+    #[test]
+    fn equipped_state_is_named() {
+        let Ok(schema) = load_cached_schema() else { return };
+        let attrs = rules::AttrIds::from_schema(&schema);
+        let mut item = raw(13, 1, vec![]);
+        item.equipped = vec![(1, 0), (9, 2)];
+        let lines = info_lines(&schema, &item, &attrs, schema.get(13));
+        assert!(lines.iter().any(|l| l == "Equipped: Scout Primary"), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "Equipped: Spy Melee"), "{lines:?}");
+    }
+
+    /// Wear is one bucket: the name, tooltip and icon URL all read the same number.
+    #[test]
+    fn wear_bucket_drives_the_label() {
+        let text = r##"
+        "items_game"
+        {
+            "items" { }
+            "attributes"
+            {
+                "749" { "name" "texture_wear_default" "hidden" "1" "stored_as_integer" "0" }
+            }
+        }
+        "##;
+        let schema = Schema::from_text(text).unwrap();
+        let mut item = raw(13, 1, vec![(749, 0.04f32.to_bits())]);
+        let bucket = wear_name(&item, &schema);
+        assert_eq!(bucket, Some(1));
+        assert_eq!(wear_label(bucket), "Factory New");
+        item.attributes = vec![(749, 0.5f32.to_bits())];
+        assert_eq!(wear_label(wear_name(&item, &schema)), "Battle Scarred");
+        // no wear attribute at all -> no bucket
+        item.attributes.clear();
+        assert_eq!(wear_name(&item, &schema), None);
+        assert_eq!(wear_label(None), "");
+    }
+
+    /// Paint targets come from the schema, are sorted by name and have no duplicate
+    /// defindexes. The paintkit tool itself is never offered.
+    #[test]
+    fn paint_targets_are_sorted_and_unique() {
+        let text = r##"
+        "items_game"
+        {
+            "items"
+            {
+                "100" { "name" "Bravo" "prefab" "paintkit_weapon" }
+                "101" { "name" "Alpha" "prefab" "paintkit_weapon" }
+                "102" { "name" "Paint Tool" "item_class" "tool" "prefab" "paintkit_tool" }
+                "103" { "name" "Plain Item" }
+                "paintkit_weapon" { "capabilities" { "can_apply_paintkit" "1" } }
+                "paintkit_tool" { "item_class" "tool" }
+            }
+        }
+        "##;
+        let schema = Schema::from_text(text).unwrap();
+        let targets = schema.paint_targets();
+        println!("{targets:?}");
+        assert_eq!(targets, vec![(101, "Alpha".to_string()), (100, "Bravo".to_string())]);
+        let mut ids: Vec<u32> = targets.iter().map(|(id, _)| *id).collect();
+        ids.dedup();
+        assert_eq!(ids.len(), targets.len(), "no duplicate defindexes");
+        let mut names: Vec<&String> = targets.iter().map(|(_, name)| name).collect();
+        let sorted = names.clone();
+        names.sort();
+        assert_eq!(names, sorted, "sorted by name");
+    }
 }

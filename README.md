@@ -59,16 +59,28 @@ the CDN URLs. Quality colours are built in, so the backpack looks the same eithe
   onto a page number sends the selection there.
 - **Selection.** Click, Ctrl-click to toggle, Shift-click for a range. `Select all (n)` /
   `Select matching (n)` selects whatever the filters currently match, and the button says which.
-- **Filters.** Name, quality, kind, class, craftable / tradable / holiday. The quality list is built
+- **Tooltips.** Built from the schema's full attribute descriptions, sorted neutral → positive →
+  negative like the game: weapon stats, unusual effects, killstreaks, strange ranks and parts,
+  paint colour, style, holiday restrictions, gift/craft credits, equipped classes, limited uses,
+  collection / item-set / loot-list sections and the game's combined trade flags. Decorated names
+  read `<Paintkit> <Weapon> (<Wear>)` with a `<Grade> Grade <Type> (<Wear>)` rarity line.
+- **Filters.** Name, quality, kind, class, craftable / tradable / Halloween. The quality list is built
   from the qualities actually in your bag, so Collector's or Decorated only appear if you own one.
-- **Sorting.** Class → slot → name, or by name / quality / level / defindex / slot, ascending or
-  descending, applied to the whole bag or just the selection.
+- **Sorting.** Class → slot → name, or by name / quality / level / defindex / slot / date,
+  ascending or descending, applied to the whole bag or just the selection. The Rarity / Type /
+  Class / Slot / Date buttons mirror the game's five sort controls.
+- **Right-click menus.** The game selects the item under the cursor before opening its menu;
+  empty cells have none. Menus are per item (Use, Unbox, Name With, Describe With, Paint With,
+  Transform Into, Delete Item, Craft → Scrap) and the pages flip with PageUp / PageDown, wrap
+  like the client, `X` deletes the selection through confirmation and `Escape` cancels a
+  pending tool or drag. Search matches the entire localized description, not just the name.
 - **Dedupe uniques.** One copy of every distinct Unique weapon is collected at the end in class →
   slot order; craftable+tradeable duplicates are packed at the front so they can be turned into
   metal; ineligible duplicates sit just behind them.
-- **Rarity borders.** The game's own palette, read from `resource/clientscheme.res` — Unique gold,
-  Haunted teal, Decorated white, Collector's red, and so on. Filtered-out slots dim completely,
-  border included.
+- **Rarity borders.** A three-state control (Off / All / Marketable only), off by default like
+  `cl_showbackpackrarities 0`. The game's own palette, read from `resource/clientscheme.res` —
+  Unique gold, Haunted teal, Decorated white, Collector's red, and so on. Only a border is drawn,
+  never a slot-wide tint. Filtered-out slots dim completely, border included.
 - **New/unplaced items.** Items the GC reports at position 0 (the client's "unacknowledged"
   state) are shown in a **NEW / UNPLACED** strip instead of being dropped. By default the app
   automatically places all of them into the first free slots on startup (backup first, then

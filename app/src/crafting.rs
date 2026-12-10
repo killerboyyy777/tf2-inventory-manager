@@ -203,6 +203,8 @@ mod tests {
 
     fn view(id: u64, defindex: u32, class: &str, kind: Kind, craftable: bool) -> ItemView {
         ItemView {
+            equipped: Vec::new(),
+            is_new: false,
             pos: (id % 100) as u32 + 1,
             id,
             defindex,
@@ -234,6 +236,7 @@ mod tests {
 
     fn plan(items: Vec<ItemView>) -> Plan {
         Plan {
+            paint_targets: Vec::new(),
             steam_id: 0,
             slots: 100,
             pages: 2,

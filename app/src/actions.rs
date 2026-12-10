@@ -423,9 +423,12 @@ pub fn suggestions_for_item(it: &ItemView) -> Vec<Suggestion> {
             s.push(Suggestion::Xifier);
         }
         if n.contains("war paint") {
+            // A war paint is consumed into a NEW weapon (k_EMsgGCConsumePaintKit), never
+            // applied with the legacy paint-can message (k_EMsgGCPaintItem).
             s.push(Suggestion::WarPaint);
-        }
-        if n.contains("paint can") || n.contains("paint") && it.kind == crate::rules::Kind::Tool {
+        } else if n.contains("paint can")
+            || n.contains("paint") && it.kind == crate::rules::Kind::Tool
+        {
             s.push(Suggestion::Paint);
         }
         if n.contains("key") && n.contains("crate") {
@@ -703,6 +706,8 @@ mod tests {
 
     fn item(id: u64, def: u32) -> crate::inventory::Item {
         crate::inventory::Item {
+            equipped: Vec::new(),
+            is_new: false,
             id,
             position: 1,
             inventory: 0,

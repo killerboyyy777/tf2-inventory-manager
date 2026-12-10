@@ -151,6 +151,8 @@ mod tests {
 
     fn item(id: u64, position: u32) -> Item {
         Item {
+            equipped: Vec::new(),
+            is_new: false,
             id,
             position,
             inventory: 0,

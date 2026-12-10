@@ -109,6 +109,8 @@ mod tests {
 
     fn item(id: u64) -> ItemView {
         ItemView {
+            equipped: Vec::new(),
+            is_new: false,
             paintkit: None,
             decal: None,
             pos: 0,

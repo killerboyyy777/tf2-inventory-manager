@@ -574,6 +574,8 @@ fn demo_plan() -> Result<pipeline::Plan> {
         }
         let d: &schema::ItemDef = pool[(n as usize * 13 + n as usize / 5) % pool.len()];
         items.push(pipeline::ItemView {
+            equipped: Vec::new(),
+            is_new: false,
             paintkit: None,
             decal: None,
             pos: items.len() as u32 + 1,
@@ -612,6 +614,7 @@ fn demo_plan() -> Result<pipeline::Plan> {
     let desired: BTreeMap<u32, u64> = items.iter().map(|i| (i.pos, i.id)).collect();
 
     Ok(pipeline::Plan {
+        paint_targets: Vec::new(),
         // placeholder: the demo never talks to Steam
         steam_id: 76561190000000000,
         slots: SLOTS,

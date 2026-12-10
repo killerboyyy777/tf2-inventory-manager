@@ -8,14 +8,16 @@ pub const SLOTS_PER_PAGE: u32 = 50;
 pub const ROWS: u32 = 5;
 pub const COLS: u32 = 10;
 
-/// `inventory` token layout: bit 30 = new/unplaced, low 16 bits = position (1-based).
+/// `inventory` token layout: bit 30 = the GC's "new item" marker, low 16 bits = position
+/// (1-based). The new bit does not move the item: it keeps its real position, the UI just
+/// draws a NEW strip for it.
 pub fn token_to_position(inventory: u32) -> u32 {
-    let is_new = (inventory >> 30) & 1;
-    if is_new == 1 {
-        0
-    } else {
-        inventory & 0xffff
-    }
+    inventory & 0xffff
+}
+
+/// The GC's "new item" marker from an `inventory` token (bit 30).
+pub fn token_is_new(inventory: u32) -> bool {
+    (inventory >> 30) & 1 == 1
 }
 
 pub fn position_to_token(position: u32) -> u32 {
@@ -77,6 +79,10 @@ pub struct Item {
     pub custom_desc: String,
     /// (def_index, raw u32) for each attribute with a 4-byte value
     pub attributes: Vec<(u32, u32)>,
+    /// (class, slot) pairs this item is equipped on, from `CSOEconItem.equipped_state`
+    pub equipped: Vec<(u32, u32)>,
+    /// the GC's "new item" bit (inventory token bit 30)
+    pub is_new: bool,
 }
 
 impl Item {
@@ -105,6 +111,12 @@ impl Item {
             custom_name: p.custom_name,
             custom_desc: p.custom_desc,
             attributes,
+            equipped: p
+                .equipped_state
+                .iter()
+                .map(|e| (e.new_class, e.new_slot))
+                .collect(),
+            is_new: token_is_new(p.inventory),
         }
     }
 
@@ -257,6 +269,39 @@ impl Inventory {
             },
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::{CSOEconItem, CSOEconItemEquipped};
+
+    /// Bit 30 marks a new item but must not hide its real position: the UI strip keys
+    /// off `is_new`, the backpack slot off `position`.
+    #[test]
+    fn new_bit_keeps_the_real_position() {
+        let token = position_to_token(42) | 0x4000_0000;
+        assert_eq!(token_to_position(token), 42);
+        assert!(token_is_new(token));
+        assert!(!token_is_new(position_to_token(42)));
+        assert_eq!(token_to_position(0x8000_0000), 0, "unplaced stays 0");
+    }
+
+    #[test]
+    fn from_proto_keeps_equipped_state() {
+        let item = Item::from_proto(CSOEconItem {
+            id: 7,
+            inventory: 9 | 0x4000_0000,
+            equipped_state: vec![
+                CSOEconItemEquipped { new_class: 1, new_slot: 0 },
+                CSOEconItemEquipped { new_class: 2, new_slot: 1 },
+            ],
+            ..Default::default()
+        });
+        assert_eq!(item.position, 9);
+        assert!(item.is_new);
+        assert_eq!(item.equipped, vec![(1, 0), (2, 1)]);
     }
 }
 

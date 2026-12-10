@@ -172,10 +172,9 @@ pub fn classify<'a>(item: &'a Item, schema: &'a Schema, attrs: &AttrIds) -> Clas
     } else if has_recipe {
         Some(true)
     } else {
-        // Most cosmetics have no craft recipe but are still craftable unless a flag
-        // says otherwise. Claiming "not craftable" here was wrong; say nothing.
-        // Crates are the exception and were handled above.
-        None
+        // The game treats an item as craftable when no "cannot craft" signal exists,
+        // even if it has no recipe of its own. Crates were handled above.
+        Some(true)
     };
 
     // Marketable is its own tag: 1 says yes, 0 says no, absent says nothing - except that a
@@ -399,6 +398,8 @@ mod tests {
 
     fn item(def_index: u32, quality: u32, origin: u32, attrs: Vec<(u32, u32)>) -> Item {
         Item {
+            equipped: Vec::new(),
+            is_new: false,
             id: def_index as u64,
             position: def_index,
             inventory: 0,
@@ -427,6 +428,13 @@ mod tests {
     #[test]
     fn conditions_compose() {
         let mut schema = Schema {
+            attribute_defs: Default::default(),
+            collections: Default::default(),
+            item_sets: Default::default(),
+            loot_lists: Default::default(),
+            particle_systems: Default::default(),
+            paint_colors: Default::default(),
+            item_levels: Default::default(),
             items: Default::default(),
             by_key: Default::default(),
             spell_by_attr: Default::default(),
@@ -460,6 +468,13 @@ mod tests {
     #[test]
     fn gift_items_are_neither_craftable_nor_tradable() {
         let schema = Schema {
+            attribute_defs: Default::default(),
+            collections: Default::default(),
+            item_sets: Default::default(),
+            loot_lists: Default::default(),
+            particle_systems: Default::default(),
+            paint_colors: Default::default(),
+            item_levels: Default::default(),
             items: Default::default(),
             by_key: Default::default(),
             spell_by_attr: Default::default(),
@@ -504,6 +519,13 @@ mod tests {
     #[test]
     fn tradable_after_date_gates_trading() {
         let schema = Schema {
+            attribute_defs: Default::default(),
+            collections: Default::default(),
+            item_sets: Default::default(),
+            loot_lists: Default::default(),
+            particle_systems: Default::default(),
+            paint_colors: Default::default(),
+            item_levels: Default::default(),
             items: Default::default(),
             by_key: Default::default(),
             spell_by_attr: Default::default(),
@@ -558,6 +580,13 @@ mod tests {
     #[test]
     fn marketable_tradable_craftable_are_separate_flags() {
         let schema = Schema {
+            attribute_defs: Default::default(),
+            collections: Default::default(),
+            item_sets: Default::default(),
+            loot_lists: Default::default(),
+            particle_systems: Default::default(),
+            paint_colors: Default::default(),
+            item_levels: Default::default(),
             items: Default::default(),
             by_key: Default::default(),
             spell_by_attr: Default::default(),
@@ -604,7 +633,7 @@ mod tests {
         let c = classify(&plain, &schema, &attrs);
         assert_eq!(c.tradable, None);
         assert_eq!(c.marketable, None);
-        assert_eq!(c.craftable, None);
+        assert_eq!(c.craftable, None, "no schema def, so nothing can be claimed");
     }
 
 }
