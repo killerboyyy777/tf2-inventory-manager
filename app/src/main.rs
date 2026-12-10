@@ -838,6 +838,52 @@ fn cmd_run_action(action: actions::Action, apply: bool) -> Result<()> {
     Ok(())
 }
 
+/// Diagnostic: list items the GC reports as unplaced (position 0). The backpack
+/// grid used to drop these entirely, which made new items look absent.
+fn cmd_unplaced() -> Result<()> {
+    let mut session = open_session()?;
+    let plan = pipeline::build(&mut session)?;
+    for note in &plan.notes {
+        println!("note: {note}");
+    }
+    let schema = load_schema(&session)?;
+    let attrs = rules::AttrIds::from_schema(&schema);
+    let community = if std::env::var_os("TF2SORTER_NO_COMMUNITY").is_none() {
+        community::Names::fetch(session.inv.steam_id).ok()
+    } else {
+        None
+    };
+    for item in session.inv.items.iter().filter(|i| i.position == 0) {
+        let classified = rules::classify(item, &schema, &attrs);
+        let image = classified
+            .def
+            .map(|d| d.image_inventory.as_str())
+            .unwrap_or("");
+        let cdn = community
+            .as_ref()
+            .and_then(|names| names.get(item.id))
+            .map(|e| e.icon_url.as_str())
+            .unwrap_or("");
+        let schema_cdn = crate::pipeline::icon_urls()
+            .get(&item.def_index)
+            .map(String::as_str)
+            .unwrap_or("");
+        let view = plan.items.iter().find(|i| i.id == item.id);
+        println!(
+            "id={} def={} name={:?} in_plan={} view_icon={:?} community_icon={} schema_icon={} image={:?}",
+            item.id,
+            item.def_index,
+            classified.name,
+            view.is_some(),
+            view.map(|v| v.icon_url.as_str()).unwrap_or(""),
+            if cdn.is_empty() { "<none>" } else { "<found>" },
+            if schema_cdn.is_empty() { "<none>" } else { "<found>" },
+            image
+        );
+    }
+    Ok(())
+}
+
 fn cmd_usable() -> Result<()> {
     let mut session = open_session()?;
     let plan = pipeline::build(&mut session)?;
@@ -1009,6 +1055,7 @@ fn run() -> Result<()> {
             cmd_undo(source, apply)
         }
         "usable" => cmd_usable(),
+        "unplaced" => cmd_unplaced(),
         "use" | "expand" | "stocking" => {
             let id: u64 = args
                 .get(1)

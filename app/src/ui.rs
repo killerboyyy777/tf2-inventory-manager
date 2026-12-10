@@ -3537,6 +3537,47 @@ impl App {
             ui.add_space(ROW_GAP);
         }
 
+        // Newly granted items sit at position 0 until TF2 assigns them a slot. They have
+        // no grid cell, so show them as a separate strip where they can be inspected and
+        // used through ACTIONS instead of silently disappearing.
+        if !editable {
+            let new_items: Vec<&ItemView> = plan.items.iter().filter(|i| i.pos == 0).collect();
+            if !new_items.is_empty() {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("NEW / UNPLACED ({})", new_items.len()))
+                            .size(11.0)
+                            .color(egui::Color32::from_rgb(207, 106, 50)),
+                    );
+                    ui.label(
+                        egui::RichText::new("not in a backpack slot yet - use ACTIONS on them")
+                            .size(11.0)
+                            .weak(),
+                    );
+                });
+                ui.horizontal_wrapped(|ui| {
+                    for it in new_items {
+                        if let Some(t) = self.tex(it) {
+                            let sized = egui::load::SizedTexture::new(
+                                t.id(),
+                                egui::vec2(30.0, 30.0),
+                            );
+                            ui.add(egui::Image::new(sized));
+                        }
+                        let label = if it.name.chars().count() > 30 {
+                            format!("{}…", it.name.chars().take(29).collect::<String>())
+                        } else {
+                            it.name.clone()
+                        };
+                        if ui.button(label).on_hover_ui(|ui| item_tooltip(ui, it, 0)).clicked() {
+                            self.message = format!("{} is unplaced (no slot yet)", it.name);
+                        }
+                    }
+                });
+            }
+        }
+
         // TF2 draws the picked-up item under the cursor: same feedback here
         if editable {
             if let Some(id) = self.editor.as_ref().and_then(|e| e.dragging) {

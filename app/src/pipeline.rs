@@ -415,13 +415,21 @@ pub fn build(session: &mut Session) -> Result<Plan> {
         let _ = std::fs::write(&path, out);
     }
 
+    // Keep unplaced items (position 0) in the plan. The GC reports newly granted items
+    // that way until TF2 assigns them a slot, and dropping them here made fresh items
+    // such as Gift-Stuffed Stockings invisible in the GUI and in ACTIONS.
     let mut classified: Vec<rules::Classified> = session
         .inv
         .items
         .iter()
-        .filter(|i| i.position > 0)
         .map(|i| rules::classify(i, &schema, &attrs))
         .collect();
+    let unplaced_count = session.inv.items.iter().filter(|i| i.position == 0).count();
+    if unplaced_count > 0 {
+        notes.push(format!(
+            "{unplaced_count} unplaced item(s) shown below the backpack"
+        ));
+    }
 
     // Items with no schema name, and defs whose backpack texture Valve never
     // shipped: the community inventory fills in both name and icon_url.
@@ -478,7 +486,14 @@ pub fn build(session: &mut Session) -> Result<Plan> {
     }
     let _ = &community_icons;
 
-    let mut order: Vec<usize> = (0..classified.len()).collect();
+    // Only placed items participate in the rearrangement. Unplaced ones are shown and
+    // can be used via ACTIONS, but must not be given a plan slot by the sorter.
+    let mut order: Vec<usize> = classified
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.item.position > 0)
+        .map(|(i, _)| i)
+        .collect();
     order.sort_by(|a, b| {
         let ca = &classified[*a];
         let cb = &classified[*b];

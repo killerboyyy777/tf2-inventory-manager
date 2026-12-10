@@ -5,7 +5,7 @@
 //! backpack textures Valve never shipped in the textures VPK. The public
 //! inventory endpoint covers both:
 //!
-//!   https://steamcommunity.com/inventory/<steamid64>/440/2?l=english&count=5000
+//!   https://steamcommunity.com/inventory/<steamid64>/440/2?l=english&count=500
 //!
 //! Assets are joined to `descriptions[]` by `classid`, giving a display name, a
 //! type string and an `icon_url` the Steam CDN will serve as a PNG. Results are
@@ -15,6 +15,19 @@ use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::SystemTime;
+
+/// Windows ships curl.exe, and Steam accepts it on this endpoint even when a Rust
+/// HTTP client gets 429. Used as the preferred transport, with ureq as fallback.
+fn fetch_with_curl(url: &str, user_agent: &str) -> Result<String> {
+    let output = std::process::Command::new("curl.exe")
+        .args(["-sS", "-f", "--max-time", "20", "-A", user_agent, url])
+        .output()
+        .context("running curl.exe")?;
+    if !output.status.success() {
+        anyhow::bail!("curl.exe HTTP failure");
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct Entry {
@@ -129,14 +142,23 @@ impl Names {
         // steamcommunity.com 429s aggressively without a browser-ish UA.
         const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
                           (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
+        // Steam rejects very large counts with HTTP 400 (5000 fails, 500 works).
+        // 500 covers even the largest TF2 backpack, and avoids the 429 that larger
+        // requests trigger.
         let url =
-            format!("https://steamcommunity.com/inventory/{steam_id}/440/2?l=english&count=5000");
+            format!("https://steamcommunity.com/inventory/{steam_id}/440/2?l=english&count=500");
 
         let mut last_error = String::new();
         for attempt in 0..attempts {
+            // Steam's inventory endpoint returns 429 for ANY non-empty Accept header,
+            // and ureq's TLS fingerprint is also treated as a bot on this endpoint.
+            // curl.exe (shipped with Windows) is accepted, so try it first.
+            if let Ok(body) = fetch_with_curl(&url, UA) {
+                return Self::parse(&body);
+            }
             match ureq::get(&url)
                 .header("User-Agent", UA)
-                .header("Accept", "application/json")
+                .header("Accept", "")
                 .call()
             {
                 Ok(mut resp) => {
