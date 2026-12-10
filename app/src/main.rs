@@ -590,6 +590,7 @@ fn demo_plan() -> Result<pipeline::Plan> {
             // a slice of copies is untradable / uncraftable, so "dupes" rules have
             // ineligible items to deal with instead of an easy all-green set
             craftable: Some(n % 9 != 0),
+            paintable: false,
             tradable: Some(n % 7 != 0),
             // give a few demo items charges so the tooltip line can be seen
             uses: if n % 23 == 0 { 5 } else { 0 },

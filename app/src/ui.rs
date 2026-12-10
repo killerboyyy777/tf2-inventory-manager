@@ -450,6 +450,14 @@ enum Tab {
     Planned,
 }
 
+/// A paint can or war paint is armed by its right-click menu; the next item click is
+/// the target, mirroring the in-game "put this on that item" interaction.
+#[derive(Clone, Copy)]
+enum PendingTool {
+    Paint(u64),
+    WarPaint(u64),
+}
+
 /// Which action the custom form will build. Kept separate from `Action` so the form
 /// can hold half-filled fields without ever producing a packet.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -781,6 +789,7 @@ struct App {
     /// The action the user has reviewed and is about to send. Nothing reaches the GC
     /// until the second click in the confirmation panel.
     pending_action: Option<crate::actions::Action>,
+    pending_tool: Option<PendingTool>,
     /// Confirmation gate for the destructive auto-craft batch.
     pending_auto: bool,
     action_busy: bool,
@@ -847,6 +856,7 @@ impl App {
             show_settings: std::env::var("TF2SORTER_SETTINGS").is_ok(),
             show_actions: false,
             pending_action: None,
+            pending_tool: None,
             pending_auto: false,
             action_busy: false,
             action_report: None,
@@ -3091,9 +3101,12 @@ impl App {
                 self.form_error = "set the ITEM ID and NAME, then PREPARE".into();
             }
             act::Suggestion::Paint => {
-                self.form_action = ActionKind::Paint;
-                self.form_tool = item.id.to_string();
-                self.form_error = "set the ITEM ID to paint, then PREPARE".into();
+                self.pending_tool = Some(PendingTool::Paint(item.id));
+                self.message = format!("Paint can armed: click the item to paint with {}", item.name);
+            }
+            act::Suggestion::WarPaint => {
+                self.pending_tool = Some(PendingTool::WarPaint(item.id));
+                self.message = format!("War paint armed: click the weapon to apply {}", item.name);
             }
             act::Suggestion::StrangePart => {
                 self.form_action = ActionKind::StrangePart;
@@ -3651,7 +3664,49 @@ impl App {
                         }
                     }
 
-                    if (editable || drag_source) && !hidden_by_dupe_filter {
+                    // Two-step painting: a paint can or war paint was armed from the
+                    // right-click menu, so this click chooses its target instead of
+                    // changing the selection.
+                    let mut tool_consumed = false;
+                    if resp.clicked() && !hidden_by_dupe_filter {
+                        if let (Some(tool), Some(target)) = (self.pending_tool, item) {
+                            let valid = match tool {
+                                PendingTool::Paint(_) => target.paintable,
+                                PendingTool::WarPaint(_) => {
+                                    target.kind == Kind::Weapon && target.paintkit.is_none()
+                                }
+                            };
+                            if valid {
+                                self.pending_action = Some(match tool {
+                                    PendingTool::Paint(paint) => act::Action::Paint {
+                                        paint,
+                                        item: target.id,
+                                        pattern: 0,
+                                    },
+                                    PendingTool::WarPaint(source_id) => {
+                                        act::Action::ConsumePaintKit {
+                                            source_id,
+                                            target_defindex: target.defindex,
+                                        }
+                                    }
+                                });
+                                self.pending_tool = None;
+                                self.show_actions = true;
+                                tool_consumed = true;
+                            } else {
+                                self.message = match tool {
+                                    PendingTool::Paint(_) => {
+                                        "That item is not paintable (no capabilities.paintable)".into()
+                                    }
+                                    PendingTool::WarPaint(_) => {
+                                        "War paint needs an undecorated weapon".into()
+                                    }
+                                };
+                            }
+                        }
+                    }
+
+                    if (editable || drag_source) && !hidden_by_dupe_filter && !tool_consumed {
                         let r = resp.clone();
                         // A greyed-out CURRENT item is already in the plan: clicking it used
                         // to select it anyway, so a "select the rest" sweep quietly picked up
@@ -3721,6 +3776,56 @@ impl App {
                                     };
                                     self.apply_suggestion(&usable, suggestion);
                                     self.show_actions = true;
+                                }
+                            }
+                            if it.paintable {
+                                let cans: Vec<(String, u64)> = plan
+                                    .items
+                                    .iter()
+                                    .filter(|p| {
+                                        act::suggestions_for_item(p)
+                                            .contains(&act::Suggestion::Paint)
+                                    })
+                                    .map(|p| (p.name.clone(), p.id))
+                                    .collect();
+                                if !cans.is_empty() {
+                                    ui.menu_button("PAINT WITH", |ui| {
+                                        for (name, paint) in &cans {
+                                            if ui.button(name).clicked() {
+                                                self.pending_action = Some(act::Action::Paint {
+                                                    paint: *paint,
+                                                    item: it.id,
+                                                    pattern: 0,
+                                                });
+                                                self.show_actions = true;
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                            if it.kind == Kind::Weapon && it.paintkit.is_none() {
+                                let kits: Vec<(String, u64)> = plan
+                                    .items
+                                    .iter()
+                                    .filter(|p| {
+                                        act::suggestions_for_item(p)
+                                            .contains(&act::Suggestion::WarPaint)
+                                    })
+                                    .map(|p| (p.name.clone(), p.id))
+                                    .collect();
+                                if !kits.is_empty() {
+                                    ui.menu_button("APPLY WAR PAINT", |ui| {
+                                        for (name, source_id) in &kits {
+                                            if ui.button(name).clicked() {
+                                                self.pending_action =
+                                                    Some(act::Action::ConsumePaintKit {
+                                                        source_id: *source_id,
+                                                        target_defindex: it.defindex,
+                                                    });
+                                                self.show_actions = true;
+                                            }
+                                        }
+                                    });
                                 }
                             }
                             if it.craftable == Some(true) && it.kind == Kind::Weapon
@@ -4154,6 +4259,7 @@ mod dupe_filter_tests {
             kind: Kind::Weapon,
             halloween: false,
             craftable: Some(craftable),
+            paintable: false,
             tradable: Some(tradable),
             marketable: Some(true),
             uses: 0,
@@ -4241,6 +4347,7 @@ mod icon_pick_tests {
             kind: Kind::Tool,
             halloween: false,
             craftable: Some(true),
+            paintable: false,
             tradable: Some(true),
             uses: 0,
             marketable: Some(true),

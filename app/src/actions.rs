@@ -359,6 +359,7 @@ pub enum Suggestion {
     DeliverGift,
     Name,
     Paint,
+    WarPaint,
     StrangePart,
     Xifier,
     Key,
@@ -374,6 +375,7 @@ impl Suggestion {
             Self::DeliverGift => "GIFT",
             Self::Name => "NAME",
             Self::Paint => "PAINT",
+            Self::WarPaint => "APPLY TO WEAPON",
             Self::StrangePart => "PART",
             Self::Xifier => "XIFIER",
             Self::Key => "KEY",
@@ -415,6 +417,9 @@ pub fn suggestions_for_item(it: &ItemView) -> Vec<Suggestion> {
         }
         if n.contains("strangifier") || n.contains("unusualifier") {
             s.push(Suggestion::Xifier);
+        }
+        if n.contains("war paint") {
+            s.push(Suggestion::WarPaint);
         }
         if n.contains("paint can") || n.contains("paint") && it.kind == crate::rules::Kind::Tool {
             s.push(Suggestion::Paint);

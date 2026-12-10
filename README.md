@@ -92,6 +92,11 @@ result is checked against a fresh backpack refresh and shown as a before/after d
   (4), 3 Reclaimed to Refined (5), fabricate a hat from 3 Refined (6) or 4 Refined + a class
   token (10). **AUTO REFINED** converts as many craftable weapons as possible through all
   three metal tiers, tier by tier with a refresh and verification after each.
+- **Painting.** Right-click a paintable item for a **PAINT WITH** submenu, or right-click a
+  paint can / war paint and then click the target. Paint cans send the legacy 16-byte
+  `MsgGCPaintItem_t` and only target items whose schema has `capabilities.paintable`. War
+  paints send `CMsgConsumePaintkit` with the war paint's item ID and the target weapon's
+  defindex; the GC creates a new Decorated Weapon, which the refresh diff verifies.
 - **Craft** (wildcard recipe `-2` by default), **trade-up**, **delete**, **gift wrap**,
   **deliver gift**, **unwrap gift**, **name item** (consumes a name tag), **remove name**,
   **paint**, **remove attribute**, **set style**, **apply strange part**, **apply

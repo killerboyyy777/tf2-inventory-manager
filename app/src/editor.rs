@@ -945,6 +945,7 @@ mod tests {
             kind: Kind::Weapon,
             halloween: false,
             craftable: Some(craftable),
+            paintable: false,
             tradable: Some(tradable),
             marketable: Some(true),
             uses: 0,

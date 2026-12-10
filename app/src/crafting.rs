@@ -215,6 +215,7 @@ mod tests {
             kind,
             halloween: false,
             craftable: Some(craftable),
+            paintable: false,
             tradable: Some(true),
             marketable: Some(true),
             uses: 0,

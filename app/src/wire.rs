@@ -521,6 +521,20 @@ mod tests {
     }
 
     #[test]
+    fn paint_packet_is_the_16_byte_legacy_struct() {
+        let (msg_type, payload) = encode_action(&Action::Paint {
+            paint: 11,
+            item: 22,
+            pattern: 0,
+        })
+        .unwrap();
+        assert_eq!(msg_type, 1009);
+        assert_eq!(payload.len(), 18 + 16);
+        assert_eq!(&payload[18..26], &11u64.to_le_bytes());
+        assert_eq!(&payload[26..34], &22u64.to_le_bytes());
+    }
+
+    #[test]
     fn place_packet_uses_the_new_format_position_token() {
         let (msg_type, payload) =
             encode_action(&Action::Place { item: 7, position: 3 }).unwrap();

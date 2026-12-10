@@ -31,6 +31,8 @@ pub struct ItemView {
     pub kind: Kind,
     pub halloween: bool,
     pub craftable: Option<bool>,
+    /// `capabilities.paintable` from the schema; paint cans can only target these.
+    pub paintable: bool,
     pub tradable: Option<bool>,
     /// tradable *and* not flagged unmarketable
     pub marketable: Option<bool>,
@@ -641,6 +643,10 @@ pub fn build(session: &mut Session) -> Result<Plan> {
             kind: c.kind,
             halloween: c.halloween,
             craftable: c.craftable,
+            paintable: c
+                .def
+                .map(|d| d.capabilities.iter().any(|cap| cap == "paintable"))
+                .unwrap_or(false),
             tradable: c.tradable,
             marketable: c.marketable,
             info: info_lines(&schema, c.item, &attrs, c.def),
