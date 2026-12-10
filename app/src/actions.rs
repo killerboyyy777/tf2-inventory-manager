@@ -63,6 +63,9 @@ impl RemovableAttribute {
 /// One GC action. Item IDs are the 64-bit IDs reported by the SO cache, not defindexes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Action {
+    /// Acknowledge a newly granted item by giving it the first free backpack slot —
+    /// what the game client does when the player accepts the item-pickup panel.
+    Place { item: u64, position: u32 },
     /// Generic consumable use: stuffed stockings, backpack expanders, promo items, etc.
     UseItem { item: u64 },
     /// Unbox a crate/case with a key.
@@ -116,7 +119,7 @@ impl Action {
     /// Every backpack item ID this action names (for confirmation text and lookup).
     pub fn targets(&self) -> Vec<u64> {
         match self {
-            Self::UseItem { item }
+            Self::Place { item, .. } | Self::UseItem { item }
             | Self::Delete { item }
             | Self::UnwrapGift { gift: item }
             | Self::RemoveName { item }
@@ -153,6 +156,7 @@ impl Action {
     /// Short verb shown on buttons and in the log.
     pub fn verb(&self) -> &'static str {
         match self {
+            Self::Place { .. } => "PLACE IN BAG",
             Self::UseItem { .. } => "USE",
             Self::UnlockCrate { .. } => "UNBOX",
             Self::Craft { .. } => "CRAFT",
@@ -185,6 +189,7 @@ impl Action {
         !matches!(
             self,
             Self::Sort { .. }
+                | Self::Place { .. }
                 | Self::SetStyle { .. }
                 | Self::RemoveName { .. }
                 | Self::RemoveAttribute { .. }
@@ -204,6 +209,7 @@ impl Action {
     /// The exact consequence shown in the confirmation dialog. No euphemisms.
     pub fn consequence(&self) -> &'static str {
         match self {
+            Self::Place { .. } => "Moves a newly granted item into the first free backpack slot. You can move it again later.",
             Self::UseItem { .. } => "Consumes this item. The GC decides what it grants; this cannot be undone.",
             Self::UnlockCrate { .. } => "Consumes the key and opens the case. The contents cannot be undone or swapped.",
             Self::Craft { .. } => "Consumes every listed item. The result cannot be undone.",
@@ -240,6 +246,9 @@ impl Action {
                 .unwrap_or_else(|| format!("item #{id}"))
         };
         match self {
+            Self::Place { item, position } => {
+                format!("Place {} into free slot {position}", name(*item))
+            }
             Self::UseItem { item } => format!("Use {}", name(*item)),
             Self::UnlockCrate { key, item } => {
                 if *key == 0 {
@@ -427,6 +436,13 @@ pub fn usable_items(plan: &Plan) -> Vec<UsableItem> {
     }
     out.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
     out
+}
+
+/// First free 1-based backpack slot. Valve's `AcknowledgeItem()` picks the same slot
+/// when the player accepts a newly granted item in the pickup panel.
+pub fn first_free_slot(plan: &Plan) -> Option<u32> {
+    let used: BTreeSet<u32> = plan.items.iter().filter(|i| i.pos > 0).map(|i| i.pos).collect();
+    (1..=plan.slots).find(|slot| !used.contains(slot))
 }
 
 /// Build the name map the confirmation dialog and reports use.

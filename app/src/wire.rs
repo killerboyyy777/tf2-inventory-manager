@@ -12,12 +12,13 @@ use crate::proto::{
     CMsgApplyAutograph, CMsgApplyStrangeCountTransfer, CMsgApplyStrangePart, CMsgApplyToolToItem,
     CMsgApplyUpgradeCard, CMsgConsumePaintkit, CMsgCraftCollectionUpgrade, CMsgGCCollectItem,
     CMsgGCRemoveCustomizationAttributeSimple, CMsgGCRemoveStrangePart, CMsgGCRemoveUpgradeCard,
-    CMsgResetStrangeScores, CMsgSortItems, CMsgUseItem,
+    CMsgResetStrangeScores, CMsgSetItemPositions, CMsgSortItems, CMsgUseItem, ItemPosition,
 };
 use crate::gc::Bridge;
 use anyhow::Result;
 use prost::Message;
 
+pub const EGC_SET_ITEM_POSITIONS: u32 = 1100;
 pub const EGC_CRAFT: u32 = 1002;
 pub const EGC_CRAFT_RESPONSE: u32 = 1003;
 pub const EGC_DELETE: u32 = 1004;
@@ -92,6 +93,16 @@ fn legacy(msg_type: u32, body: &[u8]) -> (u32, Vec<u8>) {
 /// Build the exact packet for an action. Also used by the dry-run path.
 pub fn encode_action(action: &Action) -> Result<(u32, Vec<u8>)> {
     Ok(match action {
+        Action::Place { item, position } => proto(
+            EGC_SET_ITEM_POSITIONS,
+            &CMsgSetItemPositions {
+                item_positions: vec![ItemPosition {
+                    item_id: *item,
+                    position: crate::inventory::position_to_token(*position),
+                }],
+            },
+        ),
+
         Action::UseItem { item } => proto(
             EGC_USE_ITEM,
             &CMsgUseItem {
@@ -507,6 +518,20 @@ mod tests {
         assert_eq!(craft_response(&legacy_frame(&body)), Some((0, vec![11, 12])));
         // A headerless response with many IDs must not be sliced at byte 18.
         assert_eq!(craft_response(&body), Some((0, vec![11, 12])));
+    }
+
+    #[test]
+    fn place_packet_uses_the_new_format_position_token() {
+        let (msg_type, payload) =
+            encode_action(&Action::Place { item: 7, position: 3 }).unwrap();
+        assert_eq!(msg_type, 0x80000000 | 1100);
+        // CMsgSetItemPositions.item_positions (field 1, length-delimited), then
+        // ItemPosition { item_id: 7, position: 0x80000003 }.
+        assert_eq!(payload[8], 0x0a);
+        assert_eq!(payload[9], 8);
+        assert_eq!(&payload[10..12], &[0x08, 0x07]);
+        assert_eq!(payload[12], 0x10);
+        assert_eq!(&payload[13..18], &[0x83, 0x80, 0x80, 0x80, 0x08]);
     }
 
     #[test]

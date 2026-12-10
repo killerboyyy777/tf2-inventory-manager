@@ -3556,6 +3556,7 @@ impl App {
                             .weak(),
                     );
                 });
+                let first_free = act::first_free_slot(plan);
                 ui.horizontal_wrapped(|ui| {
                     for it in new_items {
                         if let Some(t) = self.tex(it) {
@@ -3572,6 +3573,16 @@ impl App {
                         };
                         if ui.button(label).on_hover_ui(|ui| item_tooltip(ui, it, 0)).clicked() {
                             self.message = format!("{} is unplaced (no slot yet)", it.name);
+                        }
+                        // Valve's pickup panel gives a new item the first free slot when
+                        // the player acknowledges it. Offer the same explicit action.
+                        if let Some(slot) = first_free {
+                            if ui.small_button("PLACE IN BAG").clicked() {
+                                self.pending_action = Some(act::Action::Place {
+                                    item: it.id,
+                                    position: slot,
+                                });
+                            }
                         }
                     }
                 });

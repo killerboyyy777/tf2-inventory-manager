@@ -88,9 +88,10 @@ pub fn apply(editor: &mut Editor, saved: &Saved) -> Option<usize> {
             restored.insert(slot, id);
         }
     }
-    // every item in the bag must be accounted for, unless the user deliberately chose
-    // an empty/partial plan.
-    if !saved.empty_plan && restored.len() != editor.items.len() {
+    // Every item that HAS a backpack slot must be accounted for. Items at position 0
+    // are unplaced and deliberately absent from the layout; counting them here used to
+    // reject every saved layout for accounts with newly granted items.
+    if !saved.empty_plan && restored.len() != editor.current.len() {
         return None;
     }
     let n = restored.len();
@@ -179,6 +180,22 @@ mod tests {
         assert_eq!(target.layout.get(&2), Some(&10));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restores_layout_when_the_bag_has_unplaced_items() {
+        let mut target = editor(&[10, 20]);
+        let mut fresh_item = item(30);
+        fresh_item.pos = 0; // newly granted, no slot yet
+        target.items.insert(30, fresh_item);
+        let saved = Saved {
+            slots: 300,
+            layout: vec![(1, 20), (2, 10)],
+            empty_plan: false,
+        };
+        assert_eq!(apply(&mut target, &saved), Some(2));
+        assert_eq!(target.layout.get(&1), Some(&20));
+        assert!(target.items.contains_key(&30)); // still displayed
     }
 
     #[test]

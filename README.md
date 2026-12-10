@@ -69,6 +69,10 @@ the CDN URLs. Quality colours are built in, so the backpack looks the same eithe
 - **Rarity borders.** The game's own palette, read from `resource/clientscheme.res` — Unique gold,
   Haunted teal, Decorated white, Collector's red, and so on. Filtered-out slots dim completely,
   border included.
+- **New/unplaced items.** Items the GC reports at position 0 (the client's "unacknowledged"
+  state) are shown in a **NEW / UNPLACED** strip instead of being dropped. Like the game's
+  item-pickup panel, nothing is auto-placed; **PLACE IN BAG** explicitly moves one into the
+  first free slot, with confirmation and a refresh check.
 - **Backups.** Every apply writes `backups/layout-<unix>.txt` first; `undo` puts it back.
 - **Scale.** 4,000 items / 80 pages (the current cap), with the bag growing as the window does.
 
