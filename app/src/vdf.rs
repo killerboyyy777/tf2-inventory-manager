@@ -82,16 +82,18 @@ impl<'a> Parser<'a> {
         }
         if self.bytes[self.pos] == b'"' {
             self.pos += 1;
-            let mut out = String::new();
+            // Collect raw bytes, then decode as UTF-8. Pushing each byte as a `char`
+            // turned every non-ASCII sequence into mojibake.
+            let mut out: Vec<u8> = Vec::new();
             while self.pos < self.bytes.len() {
                 let b = self.bytes[self.pos];
                 if b == b'\\' {
                     self.pos += 1;
                     if let Some(&next) = self.bytes.get(self.pos) {
                         out.push(match next {
-                            b'n' => '\n',
-                            b't' => '\t',
-                            other => other as char,
+                            b'n' => b'\n',
+                            b't' => b'\t',
+                            other => other,
                         });
                         self.pos += 1;
                     }
@@ -99,11 +101,11 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     break;
                 } else {
-                    out.push(b as char);
+                    out.push(b);
                     self.pos += 1;
                 }
             }
-            Some(out)
+            Some(String::from_utf8_lossy(&out).into_owned())
         } else {
             let start = self.pos;
             while self.pos < self.bytes.len() {

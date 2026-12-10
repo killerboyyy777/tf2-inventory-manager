@@ -112,10 +112,18 @@ impl Editor {
     /// Number of items that would move. Counts in place: the UI asks for this every frame,
     /// and `diff()` builds a Vec of every move, which is wasteful with a full bag selected.
     pub fn change_count(&self) -> usize {
-        self.layout
+        let moved = self
+            .layout
             .iter()
             .filter(|(slot, id)| self.current.get(slot) != Some(id))
-            .count()
+            .count();
+        // A cleared/partial plan leaves live items with no planned slot at all.
+        let removed = self
+            .current
+            .keys()
+            .filter(|slot| !self.layout.contains_key(*slot))
+            .count();
+        moved + removed
     }
 
     pub fn pages(&self) -> u32 {
@@ -217,6 +225,7 @@ impl Editor {
         self.empty_plan = true;
         self.selection.clear();
         self.dragging = None;
+        self.anchor = None;
     }
 
 
@@ -555,6 +564,28 @@ impl Editor {
             .collect();
         targets.sort_by_key(|(slot, _)| *slot);
 
+        // Wrapping a block wider than the bag can map two items to the same slot. Rather
+        // than silently overwriting one, park the whole selection in distinct slots.
+        let mut seen_slots = std::collections::HashSet::new();
+        if targets.iter().any(|(slot, _)| !seen_slots.insert(*slot)) {
+            let selected: std::collections::HashSet<u64> = ids.iter().copied().collect();
+            let mut free: Vec<u32> = (1..=self.slots)
+                .filter(|s| {
+                    self.layout
+                        .get(s)
+                        .map_or(true, |id| selected.contains(id))
+                })
+                .collect();
+            if free.len() >= ids.len() {
+                let mut next = self.layout.clone();
+                for (id, slot) in ids.iter().zip(free.iter()) {
+                    next.insert(*slot, *id);
+                }
+                self.layout = next;
+                return;
+            }
+        }
+
         // Items arriving from CURRENT have no plan slot to vacate, so anything they land on
         // has nowhere to go and used to be dumped in the first free slot (the empty pages
         // the user had just made). When the selection is incoming and a target is taken,
@@ -643,7 +674,12 @@ impl Editor {
             return;
         }
         ids.sort_by(|a, b| {
-            let (ia, ib) = (&self.items[a], &self.items[b]);
+            // A restored plan can name items that are no longer in the bag. Never index
+            // the map directly: fall back to a stable order for unknown IDs.
+            let (ia, ib) = match (self.items.get(a), self.items.get(b)) {
+                (Some(ia), Some(ib)) => (ia, ib),
+                _ => return a.cmp(b),
+            };
             let mut ord = std::cmp::Ordering::Equal;
             for key in keys {
                 ord = self.sort_key(ia, ib, *key);
@@ -692,7 +728,7 @@ impl Editor {
                 .then(a.name.cmp(&b.name)),
             SortKey::Name => a.name.cmp(&b.name),
             SortKey::Quality => a.quality.cmp(&b.quality),
-            SortKey::Level => 0.cmp(&0),
+            SortKey::Level => a.level.cmp(&b.level),
             SortKey::Defindex => a.defindex.cmp(&b.defindex),
             SortKey::Slot => rules::slot_rank(&a.slot).cmp(&rules::slot_rank(&b.slot)),
         }
@@ -712,7 +748,12 @@ impl Editor {
         }
 
         ids.sort_by(|a, b| {
-            let (ia, ib) = (&self.items[a], &self.items[b]);
+            // A restored plan can name items that are no longer in the bag. Never index
+            // the map directly: fall back to a stable order for unknown IDs.
+            let (ia, ib) = match (self.items.get(a), self.items.get(b)) {
+                (Some(ia), Some(ib)) => (ia, ib),
+                _ => return a.cmp(b),
+            };
             let mut ord = std::cmp::Ordering::Equal;
             for key in keys {
                 ord = self.sort_key(ia, ib, *key);
@@ -898,6 +939,7 @@ mod tests {
             name: format!("weapon{def}"),
             weapon: String::new(),
             quality: rules::QUALITY_UNIQUE,
+            level: 1,
             slot: slot.to_string(),
             class: class.to_string(),
             kind: Kind::Weapon,

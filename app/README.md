@@ -3,7 +3,10 @@
 Standalone TF2 backpack sorter. Borrows the running Steam client's GC session through
 `steam_api64.dll` — no password, no Steam Guard, no second login, no TF2 process.
 
-Requires: Steam running and logged in, TF2 **closed** (appid 440 must be free).
+Requires: Steam running and logged in, TF2 **closed** (appid 440 must be free). The TF2
+install itself is optional: `cache/items_game.txt`, `cache/tf_english.txt` and
+`cache/schema_items.json` are fetched once from public mirrors and give full item names
+and CDN icons without game files. Local VPK textures and `TF_LOCALE_TXT` win when present.
 
 ```
 cargo build --release
@@ -28,7 +31,16 @@ target/release/tf2-sorter status
 | `backup` | write `backups/layout-<unix>.txt` (item IDs + positions) |
 | `undo [file] [--apply]` | restore the newest (or named) backup |
 | `icon <defindex>` | decode one backpack icon from the game's VPKs to `cache/icon_<def>.png` |
+| `usable` | list backpack items with suggested GC actions (read-only) |
+| `use <itemId> [--apply]` | `CMsgUseItem` — stuffed stockings, backpack expanders, other tools |
+| `unbox <keyId\|0> <caseId> [--apply]` | `k_EMsgGCUnlockCrate`; key ID 0 means a keyless case |
+| `act '<Action JSON>' [--apply]` | any item action, including the raw-packet form |
 | `gui` (or no args) | launch the TF2-styled backpack window |
+
+Item actions are dry runs until `--apply`. They send through the same local GC session as the
+sorter, then wait for the GC reply and verify the result with a fresh cache refresh. In the GUI
+they live behind the **ACTIONS** button and need a second confirm click; the backpack grid stays
+read-only apart from Apply.
 
 The window shows the real backpack: TF2 panel colour (`#2E2B2A`), rarity borders and
 quality colours taken from the game's own `clientscheme.res`, and item icons decoded
@@ -54,6 +66,8 @@ vpk.rs        VPK v2 reader (game archives)
 vtf.rs        VTF decoder (DXT1/DXT5/BGRA/BGR/RGBA)
 icons.rs      icon decode + disk cache + worker thread
 pipeline.rs   load → classify → layout → plan, shared by CLI and GUI
+actions.rs    item-action intents, backpack suggestions, before/after diff
+wire.rs       exact protobuf/legacy framing and response parsing
 ui.rs         egui window styled from the game's own resource files
 ```
 

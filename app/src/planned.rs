@@ -20,6 +20,9 @@ pub struct Saved {
     pub slots: u32,
     /// serialised as pairs because JSON object keys cannot be integers
     pub layout: Vec<(u32, u64)>,
+    /// In empty-plan mode the partial layout is intentional, not missing data.
+    #[serde(default)]
+    pub empty_plan: bool,
 }
 
 impl Saved {
@@ -27,6 +30,7 @@ impl Saved {
         Self {
             slots: e.slots,
             layout: e.layout.iter().map(|(s, id)| (*s, *id)).collect(),
+            empty_plan: e.empty_plan,
         }
     }
 
@@ -84,13 +88,14 @@ pub fn apply(editor: &mut Editor, saved: &Saved) -> Option<usize> {
             restored.insert(slot, id);
         }
     }
-    // every item in the bag must be accounted for: a layout missing items would silently
-    // delete them from the plan
-    if restored.len() != editor.items.len() {
+    // every item in the bag must be accounted for, unless the user deliberately chose
+    // an empty/partial plan.
+    if !saved.empty_plan && restored.len() != editor.items.len() {
         return None;
     }
     let n = restored.len();
     editor.layout = restored;
+    editor.empty_plan = saved.empty_plan;
     Some(n)
 }
 
@@ -111,6 +116,7 @@ mod tests {
             name: "Scattergun".into(),
             weapon: String::new(),
             quality: 6,
+            level: 1,
             slot: "primary".into(),
             class: "scout".into(),
             kind: Kind::Weapon,
@@ -180,6 +186,7 @@ mod tests {
         let saved = Saved {
             slots: 300,
             layout: vec![(1, 10), (2, 99)], // 99 is not in the bag any more
+            empty_plan: false,
         };
         let mut e = editor(&[10, 20]);
         assert_eq!(apply(&mut e, &saved), None, "must not drop the missing item's neighbour");
@@ -190,7 +197,7 @@ mod tests {
 
     #[test]
     fn ignores_a_save_from_a_different_bag_size() {
-        let saved = Saved { slots: 600, layout: vec![(1, 10)] };
+        let saved = Saved { slots: 600, layout: vec![(1, 10)], empty_plan: false };
         let mut e = editor(&[10]);
         assert_eq!(apply(&mut e, &saved), None);
     }

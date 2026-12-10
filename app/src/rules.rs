@@ -157,26 +157,36 @@ pub fn classify<'a>(item: &'a Item, schema: &'a Schema, attrs: &AttrIds) -> Clas
             !is_crate && (!class.is_empty() || !material.is_empty())
         })
         .unwrap_or(false);
+    let crate_like = def.map(|d| {
+        let class = d.craft_class.to_ascii_lowercase();
+        let material = d.craft_material_type.to_ascii_lowercase();
+        class.contains("crate") || material.contains("crate")
+    }).unwrap_or(false);
     let no_craft_prefab = def
         .map(|d| d.prefabs.iter().any(|p| p.eq_ignore_ascii_case("no_craft")))
         .unwrap_or(false);
-    let craftable = if no_craft_prefab || flagged(attrs.cannot_craft) {
+    let craftable = if no_craft_prefab || crate_like || flagged(attrs.cannot_craft) {
         Some(false)
     } else if def.is_none() {
         None
     } else if has_recipe {
         Some(true)
     } else {
-        // no recipe and no flag: nothing claims craftable, so say nothing
-        Some(false)
+        // Most cosmetics have no craft recipe but are still craftable unless a flag
+        // says otherwise. Claiming "not craftable" here was wrong; say nothing.
+        // Crates are the exception and were handled above.
+        None
     };
 
     // Marketable is its own tag: 1 says yes, 0 says no, absent says nothing - except that a
     // non-tradable item can never be sold, which Steam states as "Not Marketable" too.
-    let marketable = match attr(attrs.marketable) {
-        Some(v) => Some(v != 0),
-        None if tradable == Some(false) => Some(false),
-        None => None,
+    let marketable = if tradable == Some(false) {
+        Some(false)
+    } else {
+        match attr(attrs.marketable) {
+            Some(v) => Some(v != 0),
+            None => None,
+        }
     };
 
     let halloween = def.map(|d| d.is_halloween_only()).unwrap_or(false)

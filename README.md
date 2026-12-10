@@ -1,37 +1,29 @@
 # TF2 Inventory Manager
 
-A standalone Windows desktop app for rearranging a Team Fortress 2 backpack. It talks to the
-Steam Game Coordinator through the local Steam client — **no DLL injection, no TF2 process, no
-credentials, no game server**.
+A standalone Windows desktop app for rearranging a Team Fortress 2 backpack and, when you
+explicitly ask for it, using items through the same connection. It talks to the Steam Game
+Coordinator through the local Steam client — **no DLL injection, no TF2 process, no credentials,
+no game server**.
 
 Built with Rust + egui. The backpack is drawn to look and behave like the in-game one: 10×5 slots
 per page, TF2 Build typeface, quality-tinted slots, drag an item between slots or across pages.
 
-[![Download for Windows](https://img.shields.io/badge/Download-latest_for_Windows-2f6f3e?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/Repurify/tf2-inventory-manager/releases/latest)
+This is a local fork of [Repurify/tf2-inventory-manager](https://github.com/Repurify/tf2-inventory-manager),
+extended with GC item actions and offline name/icon caches. The badge and release links on
+the upstream project do not apply to this build.
 
 ## Install (no coding needed)
 
-1. Click the **Download** button above — it opens the Releases page.
-2. Download the newest **`TF2-Inventory-Manager-v*-win64.zip`**. That is the app. Ignore
-   `Source code (zip)` / `Source code (tar.gz)` — those are for developers.
-3. Right-click the downloaded zip → **Extract All** → extract it anywhere you like
-   (Desktop is fine). Do not run the exe from inside the zip.
-4. Start **Steam** and log in. **Close Team Fortress 2** if it is running.
-5. Open the extracted folder and double-click **`TF2 Sorter.exe`**.
-6. Windows may show "Windows protected your PC" because the app is unsigned. Click
-   **More info → Run anyway**.
-7. The first launch downloads the item list from the internet once (a few seconds) and
-   saves it in a `cache` folder next to the exe. After that it works offline.
+1. Copy `TF2 Sorter.exe` and the `cache` folder into one writable folder (a Desktop folder is fine).
+2. Start **Steam** and log in. **Close Team Fortress 2** if it is running.
+3. Double-click **`TF2 Sorter.exe`**. Windows may show "Windows protected your PC" because the
+   app is unsigned: choose **More info → Run anyway**.
+4. The bundled `cache` files give instant, offline item names and icons. If they are missing,
+   the app fetches them once from public mirrors and stores them beside the exe.
 
 You should see your own backpack. Nothing is changed until you press **Apply**, and every
-Apply makes a backup first.
-
-### Which file do I want?
-
-| File on the Releases page | Who it is for |
-|---|---|
-| `TF2-Inventory-Manager-v*-win64.zip` | **Everyone.** The app, ready to run. |
-| `Source code (zip)` / `Source code (tar.gz)` | Developers who want to build it themselves. |
+Apply makes a backup first. The folder must stay writable (the app writes settings, plans,
+backups and a small appid file there).
 
 ### If something looks wrong
 
@@ -42,6 +34,21 @@ Apply makes a backup first.
 | "Windows protected your PC" | More info → Run anyway (the exe is not code-signed) |
 | Icons stay empty on first run | Give it a moment, the first launch decodes them from your game's VPKs |
 
+## Without TF2 installed
+
+The game files are optional. Steam still needs to be running and logged in, but the app can
+fetch everything it needs for names and icons once and cache it:
+
+| Cache file | What it supplies | Source |
+|---|---|---|
+| `cache/items_game.txt` | item definitions, attributes, recipes | SteamDatabase's GameTracking-TF2 mirror |
+| `cache/tf_english.txt` | readable item names, strange ranks, accents | Valve's `tf/resource/tf_english.txt` from the same tracker |
+| `cache/schema_items.json` | backpack icon URLs when there is no local VPK | public, auto-refreshed economy schema mirror |
+
+All three are downloaded on first use and then work offline. `TF_LOCALE_TXT` still overrides the
+localisation file if you want a different language. With the game installed, its own VPK textures
+and localisation take precedence; without it, names come from the cached Valve file and icons from
+the CDN URLs. Quality colours are built in, so the backpack looks the same either way.
 
 ## What it does
 
@@ -65,13 +72,40 @@ Apply makes a backup first.
 - **Backups.** Every apply writes `backups/layout-<unix>.txt` first; `undo` puts it back.
 - **Scale.** 4,000 items / 80 pages (the current cap), with the bag growing as the window does.
 
+## Item actions (opt-in)
+
+The **ACTIONS** button in the toolbar opens a second panel. It never runs on its own: you pick an
+action, review the exact item IDs and the raw GC packet, then press **YES, SEND TO THE GC**. The
+result is checked against a fresh backpack refresh and shown as a before/after diff.
+
+- **Use item** — the generic consumable path: Gift-Wrapped Stuffed Stockings, Backpack Expanders,
+  and other tools that the GC handles through `CMsgUseItem`.
+- **Unbox** — supply a key ID and a case ID. A key ID of `0` sends the keyless-case form.
+- **Craft** (wildcard recipe `-2` by default), **trade-up**, **delete**, **gift wrap**,
+  **deliver gift**, **unwrap gift**, **name item** (consumes a name tag), **remove name**,
+  **paint**, **remove attribute**, **set style**, **apply strange part**, **apply
+  strangifier/unusualifier**, and **GC backpack sort**.
+- **Raw GC packet** — an expert escape hatch behind its own toggle, for actions without a preset
+  form. It sends exactly the bytes you give it; there is no validation beyond hex parsing.
+
+The backpack still shows the live and planned inventories. Actions do not use the planner and do
+not write layout backups — they send a GC message and then verify the inventory changed.
+
 ## Safety
 
-- Positions are the only thing ever written. No craft, delete, trade, open, consume, equip or rename.
+- The editor only writes positions. No craft, delete, trade, open, consume, equip or rename happens
+  from dragging items or pressing Apply.
 - The GC does not swap: moving onto an occupied slot creates a *duplicate position*. The planner
   routes every move through free slots and rejects colliding plans.
-- A sent packet is not a success — the result is verified against a fresh cache refresh, and a
-  missing echo is not treated as a failure.
+- Item actions are **irreversible** and are never implicit. Every action needs a second click on a
+  confirmation that names the item and shows its consequence; the CLI equivalent is a dry run
+  until `--apply` is passed.
+- A sent packet is not a success — every action is verified against a fresh cache refresh. An
+  action is only called OK when its expected signals arrive: either an OK GC reply, or a visible
+  before/after difference for actions with no reply. A missing reply, a non-zero code, or an empty
+  diff for a consuming action is reported as **unconfirmed**, never as success.
+- Trades and equipping are deliberately out of scope: they are not item-action GC packets (they
+  need the Steam trade API and a live game server respectively).
 
 ## Requirements
 
@@ -91,14 +125,24 @@ The binary is `app/target/release/tf2-sorter.exe`.
 ## Run
 
 ```
-tf2-sorter                 # live: your real backpack, read-only until you Apply
-tf2-sorter demo            # offline: 4,000-item synthetic bag, 80 pages, every quality
-tf2-sorter status          # CLI: steamid, items, slots, pages, position conflicts
-tf2-sorter backup          # write a backup without changing anything
+tf2-sorter                      # live: your real backpack, read-only until you Apply
+tf2-sorter demo                 # offline: 4,000-item synthetic bag, 80 pages, every quality
+tf2-sorter status               # CLI: steamid, items, slots, pages, position conflicts
+tf2-sorter backup               # write a backup without changing anything
 tf2-sorter undo <file> --apply
+
+tf2-sorter usable               # list items with suggested actions (read-only)
+tf2-sorter use <item_id>        # dry run: show the packet for a stocking / expander
+tf2-sorter use <item_id> --apply
+tf2-sorter unbox <key_id|0> <case_id> [--apply]
+tf2-sorter act '{"UseItem":{"item":123}}' [--apply]
 ```
 
+`act` accepts any `Action` as JSON, so every preset and the raw-packet form are reachable from
+the CLI. Without `--apply` it only prints the action, its consequence and the exact packet.
+
 `demo` needs no Steam, no TF2 and no GC session — it exists so the UI can be worked on offline.
+Item actions are disabled in demo mode because there is no GC worker to send them through.
 
 ## Configuration
 
@@ -108,7 +152,8 @@ tf2-sorter undo <file> --apply
 | `TF_LOCALE_TXT` | Explicit localisation file for item names (defaults to the install's `tf_english.txt`) |
 
 Item definitions (`items_game.txt`), localisation and backpack textures are read from **your own**
-game installation. Nothing is bundled except the UI typeface.
+game installation. The UI typeface, window icon and paintkit table are embedded in the exe;
+only the small caches described above are stored on disk.
 
 Item names are read from `tf_english.txt` even on a non-English install — English ships with every
 copy of the game, the schema's canonical names come from it, and TF2 Build only covers Latin glyphs.
@@ -129,6 +174,8 @@ app/src/
   inventory.rs   inventory model
   session.rs     Steam session + GC connection
   gc.rs          ISteamGameCoordinator FFI (no injection)
+  actions.rs     item-action intents, suggestions, before/after verification
+  wire.rs        exact GC message framing + response parsing
   proto.rs       GC message structs
   icons.rs       VPK texture lookup + icon cache
   vpk.rs / vtf.rs  VPK index and VTF decoding
@@ -141,7 +188,8 @@ assets/          TF2 Build typeface (see note below)
 
 `assets/tf2build-fixed.ttf` is Valve's TF2 Build typeface, extracted from the game for UI fidelity. It is
 Valve's property, is **not** covered by any licence offered by this project, and is included only so
-the UI looks right out of the box. Delete `assets/` and the app falls back to egui's default font.
+the UI looks right out of the box. The built exe embeds the font, so the `assets/` folder is
+only needed when building from source.
 
 `fix_font.py` documents the glyph repair applied to the shipped font (`tf2build-fixed.ttf`): every
 glyph re-emitted through skia-pathops, no stale hinting.

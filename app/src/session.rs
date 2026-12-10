@@ -29,6 +29,12 @@ pub struct Session {
     pub version: u32,
     pub schema_url: Option<String>,
     pub saw_cache: bool,
+    /// Recent GC messages, newest last. Item actions are confirmed by their response
+    /// message and then by a fresh cache refresh; this ring is how the action layer
+    /// sees responses without needing to own the GC pipe.
+    pub recent: Vec<(u32, Vec<u8>)>,
+    /// While refreshing, ignore CacheSubscribed messages with a version we already saw.
+    refresh_after_version: Option<u64>,
 }
 
 impl Session {
@@ -45,6 +51,8 @@ impl Session {
             version: 0,
             schema_url: None,
             saw_cache: false,
+            recent: Vec::new(),
+            refresh_after_version: None,
         };
         let deadline = Instant::now() + Duration::from_secs(180);
         loop {
@@ -126,6 +134,10 @@ impl Session {
                 msg.protobuf
             );
         }
+        self.recent.push((msg.type_id, msg.payload.clone()));
+        if self.recent.len() > 64 {
+            self.recent.remove(0);
+        }
         match msg.type_id {
             EGC_CLIENT_WELCOME => {
                 let welcome = CMsgClientWelcome::decode(msg.payload.as_slice())?;
@@ -148,6 +160,17 @@ impl Session {
                 Ok(())
             }
             ESO_CACHE_SUBSCRIBED => {
+                // A cache that was already queued before we asked for a refresh is not
+                // evidence of anything. Only accept a strictly newer version.
+                if let Some(min_version) = self.refresh_after_version {
+                    let incoming = CMsgSOCacheSubscribed::decode(msg.payload.as_slice())
+                        .map(|c| c.version)
+                        .unwrap_or(0);
+                    if incoming <= min_version {
+                        return Ok(());
+                    }
+                    self.refresh_after_version = None;
+                }
                 self.inv.load_subscribed(&msg.payload)?;
                 self.saw_cache = true;
                 Ok(())
@@ -156,9 +179,21 @@ impl Session {
                 self.inv.apply_multiple(&msg.payload)?;
                 Ok(())
             }
-            ESO_UPDATE | ESO_CREATE | ESO_DESTROY => {
+            ESO_UPDATE | ESO_CREATE => {
                 if let Ok(update) = CMsgSOSingleObject::decode(msg.payload.as_slice()) {
                     self.inv.apply_object(update.type_id, &update.object_data);
+                }
+                Ok(())
+            }
+            ESO_DESTROY => {
+                // Destroy is NOT an upsert. Decoding an empty object as a default
+                // CSOEconItem used to insert a phantom item with id 0.
+                if let Ok(update) = CMsgSOSingleObject::decode(msg.payload.as_slice()) {
+                    if let Ok(item) = crate::proto::CSOEconItem::decode(update.object_data.as_slice()) {
+                        if item.id != 0 {
+                            self.inv.remove(item.id);
+                        }
+                    }
                 }
                 Ok(())
             }
@@ -179,6 +214,7 @@ impl Session {
     /// Ask for a fresh cache and apply it. This is the only trustworthy verification.
     pub fn refresh(&mut self, timeout: Duration) -> Result<()> {
         self.saw_cache = false;
+        self.refresh_after_version = Some(self.inv.version);
         self.request_refresh()?;
         self.pump_until_cache(timeout)
     }
@@ -215,6 +251,45 @@ impl Session {
 
     pub fn item(&self, id: u64) -> Option<&Item> {
         self.inv.find(id)
+    }
+
+    /// Wait for one of the given action-response message IDs. All messages seen on the
+    /// way are still applied to the inventory, so a response never hides SO updates.
+    pub fn wait_for_response(
+        &mut self,
+        ids: &[u32],
+        timeout: Duration,
+    ) -> Option<(u32, Vec<u8>)> {
+        if ids.is_empty() {
+            return None;
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            // Check first, every iteration: the caller clears `recent` before sending,
+            // so a reply that landed during SendMessage is still a fresh response.
+            if let Some(hit) = self
+                .recent
+                .iter()
+                .find(|(t, _)| ids.contains(t))
+                .cloned()
+            {
+                return Some(hit);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            match self.bridge.pump_for(Duration::from_millis(100)) {
+                Some(msg) => {
+                    let type_id = msg.type_id;
+                    let payload = msg.payload.clone();
+                    let _ = self.handle(msg);
+                    if ids.contains(&type_id) {
+                        return Some((type_id, payload));
+                    }
+                }
+                None => {}
+            }
+        }
     }
 
     /// Drain updates for a while so the local model catches up (best effort).

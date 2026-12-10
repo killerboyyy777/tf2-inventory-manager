@@ -11,6 +11,7 @@ use crate::session::Session;
 use std::collections::HashMap;
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
+use std::sync::{Mutex, OnceLock};
 
 pub const SLOTS_PER_PAGE: u32 = 50;
 
@@ -23,6 +24,8 @@ pub struct ItemView {
     /// the base item name ("The Iron Bomber"), kept when a skin replaces `name`
     pub weapon: String,
     pub quality: u32,
+    /// item level as reported by the GC; used by the Level sort key.
+    pub level: u32,
     pub slot: String,
     pub class: String,
     pub kind: Kind,
@@ -60,8 +63,26 @@ pub struct ItemView {
 }
 
 /// The wear name a decorated weapon shows in game.
-pub fn wear_name(item: &crate::inventory::Item) -> String {
-    let Some(bits) = item.attributes.iter().find(|(a, _)| *a == 835).map(|(_, v)| *v) else {
+pub fn wear_name(item: &crate::inventory::Item, schema: &Schema) -> String {
+    // 835 is a taunt invisibility attribute in items_game.txt, not wear. Valve's
+    // names are in the schema, with the numeric defaults kept as a fallback.
+    let wear_id = schema
+        .attributes
+        .get("texture_wear_default")
+        .copied()
+        .unwrap_or(749);
+    let applied_id = schema
+        .attributes
+        .get("set_item_texture_wear")
+        .copied()
+        .unwrap_or(725);
+    let Some(bits) = item
+        .attributes
+        .iter()
+        .find(|(a, _)| *a == wear_id)
+        .or_else(|| item.attributes.iter().find(|(a, _)| *a == applied_id))
+        .map(|(_, v)| *v)
+    else {
         return String::new();
     };
     match wear_bucket(bits) {
@@ -161,11 +182,16 @@ fn apply_localization(schema: &mut Schema) {
     // like "E:/SteamLibrary/steamapps/common/Team Fortress 2", and without these tokens
     // every name falls back to the schema's internal label ("CI Bar C").
     let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    // An explicit override always wins.
+    if let Ok(explicit) = std::env::var("TF_LOCALE_TXT").or_else(|_| std::env::var("TF_ENGLISH_TXT")) {
+        candidates.push(std::path::PathBuf::from(explicit));
+    }
+    let mut others = Vec::new();
     if let Some(tf) = crate::icons::tf_dir() {
         let resource = tf.join("resource");
         candidates.push(resource.join("tf_english.txt"));
         if let Ok(rd) = std::fs::read_dir(&resource) {
-            let mut others: Vec<std::path::PathBuf> = rd
+            others = rd
                 .flatten()
                 .map(|e| e.path())
                 .filter(|p| {
@@ -175,9 +201,14 @@ fn apply_localization(schema: &mut Schema) {
                 })
                 .collect();
             others.sort();
-            candidates.extend(others);
         }
     }
+    // Cached English goes before other languages: a sorted tf_chinese.txt must not
+    // win just because no local tf_english.txt exists.
+    if let Some(p) = cached_localization() {
+        candidates.push(p);
+    }
+    candidates.extend(others);
     if std::env::var_os("TF_NAMES_FROM_VPK").is_none() {
         candidates.extend(token_paths());
     }
@@ -201,33 +232,13 @@ fn apply_localization(schema: &mut Schema) {
 /// Schema straight from the on-disk cache — no Steam session needed, so `def`,
 /// icon and name checks still work while the GC is unreachable.
 pub fn load_cached_schema() -> Result<Schema> {
+    // `load_or_download` owns the cache lock, validates the cached file (a truncated
+    // one is discarded) and downloads once from Valve's mirror via SteamDatabase when
+    // needed. Keeping that logic in one place also removes the parallel-test race that
+    // used to let one thread delete a cache another thread had just written.
     let cache = std::path::Path::new("cache/items_game.txt");
-    if !cache.exists() {
-        // Fresh clone or a standalone exe: fetch the game's own schema once and cache it.
-        // Valve's media.steampowered.com copy is gone (404); this is SteamDatabase's mirror
-        // of the same file, and it is written to cache/ so later runs are offline.
-        eprintln!("[schema] no cache/items_game.txt, fetching the schema once");
-        let mut schema = Schema::load_or_download(cache, SCHEMA_MIRROR)
-            .context("fetching items_game.txt (no local cache)")?;
-        apply_localization(&mut schema);
-        return Ok(schema);
-    }
-    // A cache damaged by a kill, a full disk or a half-copied folder must never stop the
-    // app from starting: move it aside and rebuild instead.
-    let parsed = std::fs::read_to_string(cache)
-        .ok()
-        .and_then(|text| Schema::from_text(&text).ok());
-    let mut schema = match parsed {
-        Some(schema) => schema,
-        None => {
-            eprintln!("[schema] {} is unusable - rebuilding it", cache.display());
-            let bad = cache.with_extension("txt.bad");
-            let _ = std::fs::remove_file(&bad);
-            let _ = std::fs::rename(cache, &bad);
-            Schema::load_or_download(cache, SCHEMA_MIRROR)
-                .context("rebuilding the schema cache")?
-        }
-    };
+    let mut schema = Schema::load_or_download(cache, SCHEMA_MIRROR)
+        .context("loading items_game.txt")?;
     apply_localization(&mut schema);
     Ok(schema)
 }
@@ -235,6 +246,132 @@ pub fn load_cached_schema() -> Result<Schema> {
 /// Only used when there is no local cache. SteamDatabase mirrors the file Valve ships.
 const SCHEMA_MIRROR: &str =
     "https://raw.githubusercontent.com/SteamDatabase/GameTracking-TF2/master/tf/scripts/items/items_game.txt";
+
+/// Valve ships tf_english.txt as a plain file, so a game install is not actually
+/// needed for readable names. Same tracker as the schema mirror, different path.
+const LOCALIZATION_MIRROR: &str =
+    "https://raw.githubusercontent.com/SteamTracking/GameTracking-TF2/master/tf/resource/tf_english.txt";
+static LOCALIZATION_LOCK: Mutex<()> = Mutex::new(());
+
+/// Public, automatically refreshed copy of Valve's economy schema. It carries the
+/// `image_url` field that items_game.txt lacks, so a machine with no game VPK can
+/// still draw icon tiles. Parsed once per process, cached on disk between runs.
+const ICON_SCHEMA_MIRROR: &str =
+    "https://raw.githubusercontent.com/tsuza/tf2-item-schema/master/files/item_schema_json.txt";
+static ICON_SCHEMA_LOCK: Mutex<()> = Mutex::new(());
+static ICON_URLS: OnceLock<HashMap<u32, String>> = OnceLock::new();
+
+fn parse_icon_urls(body: &str) -> HashMap<u32, String> {
+    let mut out = HashMap::new();
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(body) else {
+        return out;
+    };
+    let Some(items) = root
+        .get("result")
+        .and_then(|r| r.get("items"))
+        .and_then(|v| v.as_array())
+    else {
+        return out;
+    };
+    for item in items {
+        let (Some(defindex), Some(url)) = (
+            item.get("defindex").and_then(|v| v.as_u64()),
+            item.get("image_url").and_then(|v| v.as_str()),
+        ) else {
+            continue;
+        };
+        if url.is_empty() {
+            continue;
+        }
+        // Valve's old schema uses http:// links; the CDN serves them over https too.
+        out.insert(defindex as u32, url.replacen("http://", "https://", 1));
+    }
+    out
+}
+
+/// defindex -> backpack icon URL, from a cached public schema. Empty if unavailable;
+/// the game VPK and per-item Steam CDN icons both take precedence over this.
+pub fn icon_urls() -> &'static HashMap<u32, String> {
+    ICON_URLS.get_or_init(|| {
+        let cache = std::path::Path::new("cache/schema_items.json");
+        let body = match std::fs::read_to_string(cache) {
+            Ok(body) if body.len() > 100_000 => body,
+            _ => match fetch_icon_schema(cache) {
+                Ok(body) => body,
+                Err(e) => {
+                    eprintln!("[icons] no CDN icon fallback: {e:#}");
+                    return HashMap::new();
+                }
+            },
+        };
+        let urls = parse_icon_urls(&body);
+        eprintln!("[icons] {} CDN icon URLs cached", urls.len());
+        urls
+    })
+}
+
+fn fetch_icon_schema(cache: &std::path::Path) -> Result<String> {
+    let _guard = ICON_SCHEMA_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Ok(body) = std::fs::read_to_string(cache) {
+        if body.len() > 100_000 {
+            return Ok(body);
+        }
+    }
+    eprintln!("[icons] caching CDN icon URLs (no game install needed)");
+    let fetched = (|| -> Result<String> {
+        let mut response = ureq::get(ICON_SCHEMA_MIRROR).call()?;
+        Ok(response.body_mut().read_to_string()?)
+    })()?;
+    if fetched.len() < 100_000 {
+        anyhow::bail!("icon schema mirror returned an unexpectedly small file");
+    }
+    if let Some(dir) = cache.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = cache.with_extension(format!("json.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, &fetched)?;
+    std::fs::rename(&tmp, cache)?;
+    Ok(fetched)
+}
+
+/// Return a cached copy of tf_english.txt, fetching it once if the game did not
+/// provide one. Failures are soft: raw schema names are still usable.
+fn cached_localization() -> Option<std::path::PathBuf> {
+    let _guard = LOCALIZATION_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let cache = std::path::Path::new("cache/tf_english.txt");
+    if std::fs::metadata(cache).map(|m| m.len() > 100_000).unwrap_or(false) {
+        return Some(cache.to_path_buf());
+    }
+    eprintln!("[names] caching Valve's tf_english.txt (no game install needed)");
+    let fetched = (|| -> Result<String> {
+        let mut response = ureq::get(LOCALIZATION_MIRROR).call()?;
+        Ok(response.body_mut().read_to_string()?)
+    })();
+    let body = match fetched {
+        Ok(body) => body,
+        Err(e) => {
+            eprintln!("[names] could not fetch localisation: {e:#}");
+            return None;
+        }
+    };
+    if body.len() < 100_000 {
+        eprintln!("[names] mirror returned an unexpectedly small file");
+        return None;
+    }
+    if let Some(dir) = cache.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = cache.with_extension(format!("txt.tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, &body).is_err() || std::fs::rename(&tmp, cache).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return None;
+    }
+    Some(cache.to_path_buf())
+}
 
 pub fn load_schema(session: &Session) -> Result<Schema> {
     let url = session
@@ -453,7 +590,11 @@ pub fn build(session: &mut Session) -> Result<Plan> {
                     "https://scrap.tf/img/items/warpaint/{}_{}_{}_0.png",
                     c.item.def_index, kit, wear
                 ),
-                _ => community_icons.get(&c.item.id).cloned().unwrap_or_default(),
+                _ => community_icons
+                    .get(&c.item.id)
+                    .cloned()
+                    .or_else(|| icon_urls().get(&c.item.def_index).cloned())
+                    .unwrap_or_default(),
             };
             let icon_url_alt = if warpaint_def.is_some() {
                 format!(
@@ -475,6 +616,7 @@ pub fn build(session: &mut Session) -> Result<Plan> {
             },
             weapon: c.name.clone(),
             quality: c.quality,
+            level: c.item.level,
             slot: c.slot.clone(),
             class: if c.classes.is_empty() {
                 "all-class".to_string()
@@ -487,7 +629,7 @@ pub fn build(session: &mut Session) -> Result<Plan> {
             tradable: c.tradable,
             marketable: c.marketable,
             info: info_lines(&schema, c.item, &attrs, c.def),
-            wear: wear_name(c.item),
+            wear: wear_name(c.item, &schema),
             strange_rank: (c.item.quality == crate::rules::QUALITY_STRANGE)
                 .then(|| {
                     crate::rules::attr_value(c.item, attrs.kill_eater)
@@ -812,16 +954,22 @@ pub fn apply(session: &mut Session, plan: &Plan) -> Result<String> {
 
 /// TF2 quality colours, for the grid.
 pub fn quality_color(quality: u32) -> (u8, u8, u8) {
+    // Matches tf2_enum::Quality and the palette in ui.rs::quality_color.
     match quality {
-        0 | 6 => (178, 178, 178),   // normal / unique
-        1 => (77, 116, 85),         // genuine
-        3 => (71, 98, 145),         // vintage
-        5 => (134, 80, 172),        // unusual
-        7 => (56, 243, 171),        // haunted
-        9 => (112, 176, 74),        // community
-        11 => (207, 106, 50),       // strange
-        13 => (56, 178, 178),       // decorated weapon
-        14 => (170, 0, 0),          // collectors
+        0 => (178, 178, 178),   // Normal
+        1 => (77, 116, 85),     // Genuine
+        3 => (71, 98, 145),     // Vintage
+        5 => (134, 80, 172),    // Unusual
+        6 => (255, 215, 0),     // Unique - gold
+        7 => (112, 176, 74),    // Community
+        8 => (165, 15, 121),    // Valve
+        9 => (112, 176, 74),    // Self-Made
+        10 => (71, 98, 145),    // Customized
+        11 => (207, 106, 50),   // Strange
+        12 => (134, 80, 172),   // Completed
+        13 => (56, 243, 171),   // Haunted
+        14 => (170, 0, 0),      // Collector's
+        15 => (250, 250, 250),  // Decorated Weapon
         _ => (140, 140, 140),
     }
 }
@@ -1203,6 +1351,18 @@ mod info_tests {
             custom_desc: String::new(),
             attributes: attrs,
         }
+    }
+
+    #[test]
+    fn icon_urls_parse_and_upgrade_to_https() {
+        let body = r#"{"result":{"items":[{"defindex":5002,"image_url":"http://media.steampowered.com/apps/440/icons/a.png"},{"defindex":7,"image_url":""},{"defindex":9}]}}"#;
+        let urls = parse_icon_urls(body);
+        assert_eq!(
+            urls.get(&5002).map(String::as_str),
+            Some("https://media.steampowered.com/apps/440/icons/a.png")
+        );
+        assert!(!urls.contains_key(&7));
+        assert!(!urls.contains_key(&9));
     }
 
     /// With no .txt on disk the names must still come out right, straight from the VPK.

@@ -4,6 +4,7 @@
 //! Colours/metrics come from the game's own resources (see PHASE1-RESEARCH.md):
 //! panel #2E2B2A, quality colours from clientscheme.res.
 
+use crate::actions as act;
 use crate::editor::{Editor, SortKey};
 use crate::icons::{IconRequest, IconStore, Requested};
 use crate::pipeline::{self, ItemView, Plan};
@@ -16,12 +17,22 @@ use std::sync::Arc;
 pub enum Command {
     Reload,
     Apply(BTreeMap<u32, u64>),
+    /// A GC item action. Runs on the worker thread, which owns the session.
+    DoAction(crate::actions::Action),
 }
 
 pub struct UiMsg {
     pub plan: Option<Plan>,
     pub log: Option<String>,
     pub error: Option<String>,
+    /// Result of a GC item action, including the fresh-cache verification.
+    pub action_report: Option<crate::actions::ActionReport>,
+    /// True when this plan follows a GC item action; the editor must be rebuilt from it
+    /// and must not replay the saved layout onto a bag whose items may be gone.
+    pub actioned: bool,
+    /// Worker-side sequence number. A UI busy flag is cleared only by a reply carrying
+    /// the sequence of the command that set it.
+    pub epoch: u64,
     /// true when the user asked for a Reload: the editor is rebuilt from the fresh plan
     reloaded: bool,
     /// true when this plan is the result of an Apply — the editor must be rebuilt
@@ -202,6 +213,9 @@ fn worker(tx: Sender<UiMsg>, rx: Receiver<Command>) {
                     error: None,
                     reloaded: false,
                     applied: false,
+                    action_report: None,
+                    actioned: false,
+                    epoch: 0,
                 });
                 std::thread::sleep(std::time::Duration::from_secs(10));
             }
@@ -210,20 +224,36 @@ fn worker(tx: Sender<UiMsg>, rx: Receiver<Command>) {
 
     let mut pending_log: Option<String> = None;
     let mut applied = false;
+    let mut epoch: u64 = 0;
+    // Reload/action handlers already send their own fresh plan. Without this flag the
+    // next loop iteration sends a second one that overwrites the action result line.
+    let mut skip_next_plan = false;
     loop {
         let built = pipeline::build(&mut session);
         match built {
             Ok(plan) => {
-                let _ = tx.send(UiMsg {
-                    plan: Some(plan.clone()),
-                    log: pending_log.take(),
-                    error: None,
-                    reloaded: false,
-                    applied,
-                });
+                if skip_next_plan {
+                    skip_next_plan = false;
+                } else {
+                    let _ = tx.send(UiMsg {
+                        plan: Some(plan.clone()),
+                        log: pending_log.take(),
+                        error: None,
+                        reloaded: false,
+                        applied,
+                        action_report: None,
+                        actioned: false,
+                        epoch,
+                    });
+                }
                 applied = false;
-                match rx.recv() {
-                    Ok(Command::Apply(desired)) => {
+                let command = match rx.recv() {
+                    Ok(command) => command,
+                    Err(_) => return,
+                };
+                epoch += 1;
+                match command {
+                    Command::Apply(desired) => {
                         let current: BTreeMap<u32, u64> = plan
                             .items
                             .iter()
@@ -243,9 +273,7 @@ fn worker(tx: Sender<UiMsg>, rx: Receiver<Command>) {
                         });
                         applied = true;
                     }
-                    Ok(Command::Reload) => {
-                        // Re-open the backpack and hand the UI a fresh plan. Without this
-                        // the button only ever logged "reloading..." and nothing happened.
+                    Command::Reload => {
                         match pipeline::build(&mut session) {
                             Ok(fresh) => {
                                 let n = fresh.items.len();
@@ -255,6 +283,9 @@ fn worker(tx: Sender<UiMsg>, rx: Receiver<Command>) {
                                     error: None,
                                     reloaded: true,
                                     applied: false,
+                                    action_report: None,
+                                    actioned: false,
+                                    epoch,
                                 });
                             }
                             Err(e) => {
@@ -264,11 +295,50 @@ fn worker(tx: Sender<UiMsg>, rx: Receiver<Command>) {
                                     error: Some(format!("reload failed: {e:#}")),
                                     reloaded: false,
                                     applied: false,
+                                    action_report: None,
+                                    actioned: false,
+                                    epoch,
                                 });
                             }
                         }
+                        skip_next_plan = true;
                     }
-                    Err(_) => return,
+                    Command::DoAction(action) => {
+                        // The session is owned by this worker: sending from the UI thread
+                        // would mean two clients on one GC pipe. Verify against a fresh
+                        // cache before telling the user anything succeeded.
+                        let result = crate::actions::execute(&mut session, &action, &plan);
+                        match result {
+                            Ok(report) => {
+                                let text = report.format();
+                                let fresh = pipeline::build(&mut session);
+                                let error = fresh.as_ref().err().map(|e| format!("refresh failed: {e:#}"));
+                                let _ = tx.send(UiMsg {
+                                    plan: fresh.ok(),
+                                    log: Some(text),
+                                    error,
+                                    reloaded: false,
+                                    applied: false,
+                                    action_report: Some(report),
+                                    actioned: true,
+                                    epoch,
+                                });
+                            }
+                            Err(e) => {
+                                let _ = tx.send(UiMsg {
+                                    plan: None,
+                                    log: None,
+                                    error: Some(format!("action failed: {e:#}")),
+                                    reloaded: false,
+                                    applied: false,
+                                    action_report: None,
+                                    actioned: true,
+                                    epoch,
+                                });
+                            }
+                        }
+                        skip_next_plan = true;
+                    }
                 }
             }
             Err(e) => {
@@ -278,10 +348,14 @@ fn worker(tx: Sender<UiMsg>, rx: Receiver<Command>) {
                     error: Some(format!("{e:#}")),
                     reloaded: false,
                     applied: false,
+                    action_report: None,
+                    actioned: false,
+                    epoch,
                 });
                 if rx.recv().is_err() {
                     return;
                 }
+                epoch += 1;
             }
         }
     }
@@ -293,6 +367,94 @@ fn worker(tx: Sender<UiMsg>, rx: Receiver<Command>) {
 enum Tab {
     Current,
     Planned,
+}
+
+/// Which action the custom form will build. Kept separate from `Action` so the form
+/// can hold half-filled fields without ever producing a packet.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActionKind {
+    Use,
+    Unbox,
+    Craft,
+    TradeUp,
+    Delete,
+    Wrap,
+    Deliver,
+    Unwrap,
+    Name,
+    RemoveName,
+    Paint,
+    RemoveAttribute,
+    Style,
+    StrangePart,
+    RemoveStrangePart,
+    ResetStrangeScores,
+    TransferStrangeCount,
+    Xifier,
+    UpgradeCard,
+    RemoveUpgradeCard,
+    Autograph,
+    WarPaint,
+    Sort,
+    Raw,
+}
+
+impl ActionKind {
+    const ALL: &'static [Self] = &[
+        Self::Use,
+        Self::Unbox,
+        Self::Craft,
+        Self::TradeUp,
+        Self::Delete,
+        Self::Wrap,
+        Self::Deliver,
+        Self::Unwrap,
+        Self::Name,
+        Self::RemoveName,
+        Self::Paint,
+        Self::RemoveAttribute,
+        Self::Style,
+        Self::StrangePart,
+        Self::RemoveStrangePart,
+        Self::ResetStrangeScores,
+        Self::TransferStrangeCount,
+        Self::Xifier,
+        Self::UpgradeCard,
+        Self::RemoveUpgradeCard,
+        Self::Autograph,
+        Self::WarPaint,
+        Self::Sort,
+        Self::Raw,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Use => "USE ITEM (stocking / expander)",
+            Self::Unbox => "UNBOX CASE (key + case)",
+            Self::Craft => "CRAFT (recipe + items)",
+            Self::TradeUp => "TRADE-UP (10 items)",
+            Self::Delete => "DELETE ITEM",
+            Self::Wrap => "GIFT WRAP (wrap + item)",
+            Self::Deliver => "DELIVER GIFT (gift + Steam ID)",
+            Self::Unwrap => "UNWRAP GIFT",
+            Self::Name => "NAME ITEM (nametag + name)",
+            Self::RemoveName => "REMOVE ITEM NAME",
+            Self::Paint => "PAINT ITEM (paint can + item)",
+            Self::RemoveAttribute => "REMOVE ATTRIBUTE",
+            Self::Style => "SET STYLE",
+            Self::StrangePart => "APPLY STRANGE PART",
+            Self::RemoveStrangePart => "REMOVE STRANGE PART (score type in EXTRA)",
+            Self::ResetStrangeScores => "RESET STRANGE SCORES",
+            Self::TransferStrangeCount => "TRANSFER STRANGE COUNT (tool + src + dst)",
+            Self::Xifier => "APPLY STRANGIFIER / UNUSUALIFIER",
+            Self::UpgradeCard => "APPLY KILLSTREAK UPGRADE CARD",
+            Self::RemoveUpgradeCard => "REMOVE UPGRADE CARD (index in EXTRA)",
+            Self::Autograph => "APPLY AUTOGRAPH",
+            Self::WarPaint => "APPLY WAR PAINT (defindex in EXTRA)",
+            Self::Sort => "SORT BACKPACK",
+            Self::Raw => "RAW GC PACKET (expert)",
+        }
+    }
 }
 
 /// A quality filter. `None` means "any quality"; anything else is a specific quality id.
@@ -532,6 +694,31 @@ struct App {
     last_plan_save: std::time::Instant,
     settings: crate::settings::Settings,
     show_settings: bool,
+
+    // ---------------- GC item actions (opt-in, confirm-before-send)
+    show_actions: bool,
+    /// The action the user has reviewed and is about to send. Nothing reaches the GC
+    /// until the second click in the confirmation panel.
+    pending_action: Option<crate::actions::Action>,
+    action_busy: bool,
+    action_report: Option<crate::actions::ActionReport>,
+    action_log: Vec<String>,
+    /// Sequence of the last command we sent, and the reply we are waiting for.
+    sent_epoch: u64,
+    awaiting_seq: Option<u64>,
+    /// Advanced raw-packet form, hidden behind its own toggle.
+    raw_enabled: bool,
+    form_action: ActionKind,
+    form_item: String,
+    form_tool: String,
+    form_ids: String,
+    form_extra: String,
+    form_name: String,
+    form_attribute: act::RemovableAttribute,
+    raw_msg_type: String,
+    raw_hex: String,
+    raw_protobuf: bool,
+    form_error: String,
 }
 
 impl App {
@@ -575,6 +762,25 @@ impl App {
             last_plan_save: std::time::Instant::now(),
             settings,
             show_settings: std::env::var("TF2SORTER_SETTINGS").is_ok(),
+            show_actions: false,
+            pending_action: None,
+            action_busy: false,
+            action_report: None,
+            action_log: Vec::new(),
+            sent_epoch: 0,
+            awaiting_seq: None,
+            raw_enabled: false,
+            form_action: ActionKind::Use,
+            form_item: String::new(),
+            form_tool: String::new(),
+            form_ids: String::new(),
+            form_extra: String::new(),
+            form_name: String::new(),
+            form_attribute: act::RemovableAttribute::Paint,
+            raw_msg_type: String::new(),
+            raw_hex: String::new(),
+            raw_protobuf: false,
+            form_error: String::new(),
         }
     }
 
@@ -592,29 +798,45 @@ impl App {
         self.plan = Some(plan);
     }
 
+    /// Call just before sending a worker command. The worker echoes the same sequence
+    /// in its reply, so unrelated plan messages cannot re-enable a busy button.
+    fn mark_command_sent(&mut self) {
+        self.sent_epoch += 1;
+        self.awaiting_seq = Some(self.sent_epoch);
+    }
+
     fn poll(&mut self, ctx: &egui::Context) {
         loop {
             match self.rx.try_recv() {
                 Ok(msg) => {
-                    // any reply means the worker is done with us
-                    self.applying = false;
+                    // Only the reply to the command we are waiting for clears a busy
+                    // flag. Unrelated plan messages and connection retries must not.
+                    if self.awaiting_seq.is_some_and(|seq| msg.epoch == seq) {
+                        self.applying = false;
+                        self.action_busy = false;
+                        self.awaiting_seq = None;
+                    }
                     if let Some(plan) = msg.plan {
                         // a plan that came back from Apply is the new truth: rebuild
                         // the editor even if it was dirty, or the Apply button (and
                         // its confirm dialog) never goes away
                         let rebuild = msg.applied
                             || msg.reloaded
+                            || msg.actioned
                             || !self.editor.as_ref().map(|e| e.is_dirty()).unwrap_or(false);
-                        let pages = (plan.slots / PER_PAGE).max(plan.pages).max(1);
+                        let pages = plan.slots.div_ceil(PER_PAGE).max(plan.pages).max(1);
                         self.page_plan = self.page_plan.clamp(1, pages);
                         if rebuild {
                             let mut editor = Editor::from_plan(&plan);
-                            // pick up where the last session left off, when the save still
-                            // describes this bag
-                            if let Some(saved) = crate::planned::load(&crate::planned::path()) {
-                                if let Some(n) = crate::planned::apply(&mut editor, &saved) {
-                                    self.message =
-                                        format!("RESTORED THE PLANNED LAYOUT ({n} ITEMS)");
+                            // Restore the saved layout only on the first plan of a session.
+                            // After Reload or a GC action it can reference items that no
+                            // longer exist, and would bring back edits the user discarded.
+                            if !msg.applied && !msg.reloaded && !msg.actioned {
+                                if let Some(saved) = crate::planned::load(&crate::planned::path()) {
+                                    if let Some(n) = crate::planned::apply(&mut editor, &saved) {
+                                        self.message =
+                                            format!("RESTORED THE PLANNED LAYOUT ({n} ITEMS)");
+                                    }
                                 }
                             }
                             self.editor = Some(editor);
@@ -629,6 +851,15 @@ impl App {
                     if let Some(l) = msg.log {
                         self.log = l;
                     }
+                    if let Some(report) = msg.action_report {
+                        let text = report.format();
+                        self.action_log.push(text);
+                        if self.action_log.len() > 20 {
+                            self.action_log.remove(0);
+                        }
+                        self.action_report = Some(report);
+                        self.action_busy = false;
+                    }
                     if msg.error.is_some() {
                         self.error = msg.error;
                         self.log = "error".into();
@@ -641,6 +872,11 @@ impl App {
         loop {
             match self.icon_rx.try_recv() {
                 Ok((key, w, h, rgba)) => {
+                    if w == 0 || h == 0 || rgba.is_empty() {
+                        // Failed fetch: allow a retry on a later frame.
+                        self.requested.release(key);
+                        continue;
+                    }
                     let img =
                         egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
                     let tex =
@@ -1437,7 +1673,7 @@ impl App {
     fn write_diag_once(&mut self, ctx: &egui::Context) {
         // the monitor scale and the zoom only settle after a few frames
         self.diag_frames += 1;
-        if self.diag_frames != 40 {
+        if self.diag_frames == 40 {
         let ppp = ctx.pixels_per_point();
         let native = ctx.native_pixels_per_point().unwrap_or(ppp);
         let screen = ctx.screen_rect();
@@ -1456,6 +1692,7 @@ font         tf2build-fixed.ttf (embedded, unchanged since v0.2.1)
             screen.height(),
             !self.settings.sharp_text,
         );
+        let _ = std::fs::create_dir_all("cache");
         let _ = std::fs::write("cache/ui-diag.txt", text);
         }
     }
@@ -1531,17 +1768,22 @@ impl eframe::App for App {
         if let Some(e) = &mut self.editor {
             e.overflow = self.settings.overflow;
         }
-        // ctrl+z undo, ctrl+y / ctrl+r / ctrl+shift+z redo
-        let (undo, redo) = ctx.input(|i| {
-            let cmd = i.modifiers.command;
-            let shift = i.modifiers.shift;
-            (
-                cmd && !shift && i.key_pressed(egui::Key::Z),
-                cmd && (i.key_pressed(egui::Key::Y)
-                    || i.key_pressed(egui::Key::R)
-                    || (shift && i.key_pressed(egui::Key::Z))),
-            )
-        });
+        // ctrl+z undo, ctrl+y / ctrl+r / ctrl+shift+z redo — but never steal the
+        // shortcut from a text field (search box, API key, ACTIONS form).
+        let (undo, redo) = if ctx.wants_keyboard_input() {
+            (false, false)
+        } else {
+            ctx.input(|i| {
+                let cmd = i.modifiers.command;
+                let shift = i.modifiers.shift;
+                (
+                    cmd && !shift && i.key_pressed(egui::Key::Z),
+                    cmd && (i.key_pressed(egui::Key::Y)
+                        || i.key_pressed(egui::Key::R)
+                        || (shift && i.key_pressed(egui::Key::Z))),
+                )
+            })
+        };
         if let Some(e) = &mut self.editor {
             if undo && e.undo() {
                 self.message = "UNDO".into();
@@ -1608,6 +1850,7 @@ impl eframe::App for App {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Reload").clicked() {
+                            self.mark_command_sent();
                             let _ = self.tx.send(Command::Reload);
                             self.log = "reloading...".into();
                         }
@@ -1781,7 +2024,12 @@ impl eframe::App for App {
                         .map(|e| !e.selection.is_empty())
                         .unwrap_or(false);
                     ui.label(egui::RichText::new("MOVE SELECTION").size(11.0).weak());
-                    let total_pages = (self.plan.as_ref().map(|p| p.slots).unwrap_or(4000) / 50).max(1);
+                    let total_pages = self
+                        .plan
+                        .as_ref()
+                        .map(|p| p.slots.div_ceil(50))
+                        .unwrap_or(80)
+                        .max(1);
                     ui.add_enabled(
                         has_sel,
                         egui::DragValue::new(&mut self.dest_page).range(1..=total_pages).speed(0.1),
@@ -1924,8 +2172,12 @@ impl eframe::App for App {
                             .size(11.0),
                         );
                         if ui.button(egui::RichText::new("Yes, apply").strong()).clicked() {
-                            let sent = match &self.editor {
-                                Some(e) => self.tx.send(Command::Apply(e.desired())).is_ok(),
+                            let desired = self.editor.as_ref().map(|e| e.desired());
+                            let sent = match desired {
+                                Some(desired) => {
+                                    self.mark_command_sent();
+                                    self.tx.send(Command::Apply(desired)).is_ok()
+                                }
                                 None => false,
                             };
                             self.confirming = false;
@@ -2020,6 +2272,10 @@ impl eframe::App for App {
                 ui.horizontal(|ui| {
                     if gear_button(ui, self.show_settings).clicked() {
                         self.show_settings = !self.show_settings;
+                    }
+                    ui.add_space(6.0);
+                    if tab_button(ui, "ACTIONS", self.show_actions) {
+                        self.show_actions = !self.show_actions;
                     }
                     // the CURRENT / PLANNED tabs are meaningless side by side - both bags are
                     // on screen - so they only exist in tabs mode
@@ -2127,9 +2383,56 @@ impl eframe::App for App {
         if self.show_settings {
             self.settings_window(ctx, settings_was_open);
         }
+        self.draw_actions_window(ctx);
     }
 }
 
+
+fn field(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(label).size(11.0));
+        ui.add(
+            egui::TextEdit::singleline(value)
+                .hint_text(hint)
+                .desired_width(300.0)
+                .font(egui::TextStyle::Monospace),
+        );
+    });
+}
+
+fn parse_field(text: &str, label: &str) -> Result<u64, String> {
+    let s = text.trim();
+    if s.is_empty() {
+        return Err(format!("{label} is required"));
+    }
+    s.parse::<u64>()
+        .map_err(|_| format!("{label} must be a numeric item ID"))
+}
+
+fn parse_u32_field(text: &str, label: &str) -> Result<u32, String> {
+    let s = text.trim();
+    if s.is_empty() {
+        return Err(format!("{label} is required"));
+    }
+    s.parse::<u32>()
+        .map_err(|_| format!("{label} must be a number from 0 to 4294967295"))
+}
+
+fn parse_list(text: &str) -> Result<Vec<u64>, String> {
+    let mut out = Vec::new();
+    for part in text.split(',') {
+        let s = part.trim();
+        if s.is_empty() {
+            continue;
+        }
+        out.push(s.parse::<u64>().map_err(|_| format!("invalid item ID {s:?}"))?);
+    }
+    if out.is_empty() {
+        Err("at least one item ID is required".into())
+    } else {
+        Ok(out)
+    }
+}
 
 /// TF2-style cog: eight spokes around a ring, drawn rather than typed so it cannot fall
 /// back to a missing-glyph box like the W did.
@@ -2368,11 +2671,431 @@ impl App {
         }
     }
 
+    // ------------------------------------------------------- GC item actions UI
+
+    fn draw_actions_window(&mut self, ctx: &egui::Context) {
+        if !self.show_actions {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("GC ITEM ACTIONS")
+            .open(&mut open)
+            .default_size(egui::vec2(650.0, 660.0))
+            .min_size(egui::vec2(430.0, 400.0))
+            .vscroll(true)
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new("ITEM ACTIONS - LOCAL STEAM GC, NO CREDENTIALS")
+                        .strong(),
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "Nothing is sent until you confirm. Most item actions are irreversible; every result is checked against a fresh backpack refresh.",
+                    )
+                    .size(11.0)
+                    .color(egui::Color32::from_rgb(255, 205, 90)),
+                );
+                ui.separator();
+
+                if self.action_busy {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("waiting for the GC and verifying the result...");
+                    });
+                }
+
+                if let Some(pending) = self.pending_action.clone() {
+                    self.actions_confirm(ui, &pending);
+                } else {
+                    self.actions_form(ui);
+                }
+
+                ui.separator();
+                ui.collapsing("LAST RESULT", |ui| {
+                    if let Some(r) = &self.action_report {
+                        ui.label(r.format());
+                        ui.label(egui::RichText::new(r.evidence()).size(11.0).weak());
+                    } else {
+                        ui.label("no action has run yet");
+                    }
+                });
+                ui.collapsing(format!("HISTORY ({})", self.action_log.len()), |ui| {
+                    for line in &self.action_log {
+                        ui.label(line);
+                        ui.separator();
+                    }
+                });
+            });
+        self.show_actions = open;
+    }
+
+    fn actions_form(&mut self, ui: &mut egui::Ui) {
+        ui.heading("FROM YOUR BACKPACK");
+        let usable = self.plan.as_ref().map(act::usable_items).unwrap_or_default();
+        if usable.is_empty() {
+            ui.label(
+                egui::RichText::new("No obvious consumables found. Use the manual form below.")
+                    .size(11.0)
+                    .weak(),
+            );
+        }
+        for u in &usable {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(&u.name);
+                for s in &u.suggestions {
+                    if ui.small_button(s.label()).clicked() {
+                        self.apply_suggestion(u, *s);
+                    }
+                }
+            });
+        }
+
+        ui.separator();
+        ui.heading("MANUAL ACTION");
+        egui::ComboBox::from_label("ACTION")
+            .selected_text(self.form_action.label())
+            .show_ui(ui, |ui| {
+                for kind in ActionKind::ALL {
+                    // The raw packet form stays behind its own toggle: it can send
+                    // literally anything, so it must not be one click away.
+                    if *kind == ActionKind::Raw && !self.raw_enabled {
+                        continue;
+                    }
+                    ui.selectable_value(&mut self.form_action, *kind, kind.label());
+                }
+            });
+
+        field(ui, "ITEM ID", &mut self.form_item, "target item (or the item to use)");
+        field(ui, "TOOL ID", &mut self.form_tool, "key / wrap / nametag / paint / part / xifier");
+        field(ui, "ITEM IDS", &mut self.form_ids, "comma-separated, for craft / trade-up");
+        field(ui, "EXTRA", &mut self.form_extra, "recipe, style, sort type or Steam ID");
+        if self.form_action == ActionKind::Name {
+            field(ui, "NAME", &mut self.form_name, "the new item name");
+        }
+        if self.form_action == ActionKind::RemoveAttribute {
+            egui::ComboBox::from_label("ATTRIBUTE")
+                .selected_text(self.form_attribute.label())
+                .show_ui(ui, |ui| {
+                    for a in act::RemovableAttribute::ALL {
+                        ui.selectable_value(&mut self.form_attribute, *a, a.label());
+                    }
+                });
+        }
+
+        let was_raw = self.raw_enabled;
+        ui.checkbox(&mut self.raw_enabled, "SHOW RAW PACKET FORM (EXPERT)");
+        if was_raw && !self.raw_enabled && self.form_action == ActionKind::Raw {
+            self.form_action = ActionKind::Use;
+        }
+        if self.raw_enabled {
+            field(ui, "MSG ID", &mut self.raw_msg_type, "decimal or 0x hex");
+            field(
+                ui,
+                "BODY HEX",
+                &mut self.raw_hex,
+                "legacy struct body only (the 18-byte header is added) or protobuf body",
+            );
+            ui.checkbox(&mut self.raw_protobuf, "protobuf framed (otherwise legacy)");
+        }
+
+        if ui.button("PREPARE ACTION").clicked() {
+            match self.build_action() {
+                Ok(action) => {
+                    self.pending_action = Some(action);
+                    self.form_error.clear();
+                }
+                Err(e) => self.form_error = e,
+            }
+        }
+        if !self.form_error.is_empty() {
+            ui.colored_label(egui::Color32::from_rgb(255, 110, 110), &self.form_error);
+        }
+    }
+
+    fn actions_confirm(&mut self, ui: &mut egui::Ui, pending: &act::Action) {
+        let names = self.plan.as_ref().map(act::name_map).unwrap_or_default();
+        ui.heading(format!("CONFIRM: {}", pending.verb()));
+        ui.label(pending.describe(&names));
+        ui.label(
+            egui::RichText::new(pending.consequence())
+                .size(11.0)
+                .color(egui::Color32::from_rgb(255, 120, 90)),
+        );
+        let encoded = crate::wire::encode_action(pending);
+        match &encoded {
+            Ok((msg_type, payload)) => {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "GC message 0x{msg_type:08X} ({} bytes)",
+                        payload.len()
+                    ))
+                    .monospace()
+                    .size(11.0),
+                );
+                ui.label(
+                    egui::RichText::new(hex::encode(&payload[..payload.len().min(48)]))
+                        .monospace()
+                        .size(10.0)
+                        .weak(),
+                );
+            }
+            Err(e) => {
+                ui.colored_label(egui::Color32::from_rgb(255, 110, 110), e.to_string());
+            }
+        }
+        ui.horizontal(|ui| {
+            // Never offer to send a packet we just failed to build.
+            let can_send = encoded.is_ok() && !self.action_busy;
+            if ui
+                .add_enabled(
+                    can_send,
+                    egui::Button::new(egui::RichText::new("YES, SEND TO THE GC").strong()),
+                )
+                .clicked()
+            {
+                self.mark_command_sent();
+                if self.tx.send(Command::DoAction(pending.clone())).is_ok() {
+                    self.action_busy = true;
+                    self.pending_action = None;
+                    self.log = "sending item action to the GC...".into();
+                } else {
+                    self.form_error = "no GC worker (demo mode: nothing was sent)".into();
+                }
+            }
+            if ui.button("CANCEL").clicked() {
+                self.pending_action = None;
+            }
+        });
+    }
+
+    fn apply_suggestion(&mut self, item: &act::UsableItem, suggestion: act::Suggestion) {
+        match suggestion {
+            act::Suggestion::Use => {
+                self.pending_action = Some(act::Action::UseItem { item: item.id });
+            }
+            act::Suggestion::UnwrapGift => {
+                self.pending_action = Some(act::Action::UnwrapGift { gift: item.id });
+            }
+            act::Suggestion::Unbox => {
+                self.form_action = ActionKind::Unbox;
+                self.form_item = item.id.to_string();
+                let key = self
+                    .plan
+                    .as_ref()
+                    .and_then(|p| {
+                        act::usable_items(p)
+                            .into_iter()
+                            .find(|u| u.suggestions.contains(&act::Suggestion::Key))
+                    })
+                    .map(|u| u.id)
+                    .unwrap_or(0);
+                self.form_tool = if key == 0 {
+                    String::new()
+                } else {
+                    key.to_string()
+                };
+                self.form_error = "set the key ID (0 = keyless case), then PREPARE".into();
+            }
+            act::Suggestion::GiftWrap => {
+                self.form_action = ActionKind::Wrap;
+                self.form_tool = item.id.to_string();
+                self.form_error = "set the ITEM ID to wrap, then PREPARE".into();
+            }
+            act::Suggestion::DeliverGift => {
+                self.form_action = ActionKind::Deliver;
+                self.form_item = item.id.to_string();
+                self.form_error = "set the recipient Steam ID in EXTRA, then PREPARE".into();
+            }
+            act::Suggestion::Name => {
+                self.form_action = ActionKind::Name;
+                self.form_tool = item.id.to_string();
+                self.form_error = "set the ITEM ID and NAME, then PREPARE".into();
+            }
+            act::Suggestion::Paint => {
+                self.form_action = ActionKind::Paint;
+                self.form_tool = item.id.to_string();
+                self.form_error = "set the ITEM ID to paint, then PREPARE".into();
+            }
+            act::Suggestion::StrangePart => {
+                self.form_action = ActionKind::StrangePart;
+                self.form_tool = item.id.to_string();
+                self.form_error = "set the ITEM ID to apply the part to, then PREPARE".into();
+            }
+            act::Suggestion::Xifier => {
+                self.form_action = ActionKind::Xifier;
+                self.form_tool = item.id.to_string();
+                self.form_error = "set the ITEM ID to apply the xifier to, then PREPARE".into();
+            }
+            act::Suggestion::Key => {
+                self.form_action = ActionKind::Unbox;
+                self.form_tool = item.id.to_string();
+                self.form_error = "set the CASE item ID, then PREPARE".into();
+            }
+        }
+    }
+
+    fn build_action(&self) -> Result<act::Action, String> {
+        let nonzero = |value: u64, label: &str| -> Result<u64, String> {
+            if value == 0 {
+                Err(format!("{label} must not be 0"))
+            } else {
+                Ok(value)
+            }
+        };
+        let id = || nonzero(parse_field(&self.form_item, "ITEM ID")?, "ITEM ID");
+        let tool = || nonzero(parse_field(&self.form_tool, "TOOL ID")?, "TOOL ID");
+        let extra = || parse_field(&self.form_extra, "EXTRA");
+        let ids = || -> Result<Vec<u64>, String> {
+            let src = if self.form_ids.trim().is_empty() {
+                &self.form_item
+            } else {
+                &self.form_ids
+            };
+            let list = parse_list(src)?;
+            if list.contains(&0) {
+                return Err("item ID list must not contain 0".into());
+            }
+            Ok(list)
+        };
+        Ok(match self.form_action {
+            ActionKind::Use => act::Action::UseItem { item: id()? },
+            ActionKind::Unbox => act::Action::UnlockCrate {
+                // 0 is a valid keyless case: INVALID_ITEM_ID on the wire.
+                key: self
+                    .form_tool
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|_| "TOOL ID must be numeric (0 = keyless)".to_string())?,
+                item: id()?,
+            },
+            ActionKind::Craft => {
+                let recipe: i16 = if self.form_extra.trim().is_empty() {
+                    -2 // the GC's wildcard recipe, used when no recipe is given
+                } else {
+                    self.form_extra.trim().parse::<i16>().map_err(|_| {
+                        "EXTRA recipe must be a number from -32768 to 32767".to_string()
+                    })?
+                };
+                act::Action::Craft {
+                    items: ids()?,
+                    recipe,
+                }
+            }
+            ActionKind::TradeUp => {
+                let items = ids()?;
+                if items.len() != 10 {
+                    return Err("TRADE-UP needs exactly 10 item IDs in ITEM IDS".into());
+                }
+                act::Action::TradeUp { items }
+            }
+            ActionKind::Delete => act::Action::Delete { item: id()? },
+            ActionKind::Wrap => act::Action::GiftWrap {
+                wrap: tool()?,
+                item: id()?,
+            },
+            ActionKind::Deliver => act::Action::DeliverGift {
+                gift: id()?,
+                steam_id: extra()?,
+            },
+            ActionKind::Unwrap => act::Action::UnwrapGift { gift: id()? },
+            ActionKind::Name => {
+                let name = self.form_name.trim();
+                if name.is_empty() || name.contains('\0') {
+                    return Err("NAME must be non-empty and contain no NUL bytes".into());
+                }
+                act::Action::NameItem {
+                    nametag: tool()?,
+                    item: id()?,
+                    name: name.to_string(),
+                    description: false,
+                }
+            }
+            ActionKind::RemoveName => act::Action::RemoveName { item: id()? },
+            ActionKind::Paint => act::Action::Paint {
+                paint: tool()?,
+                item: id()?,
+                pattern: 0,
+            },
+            ActionKind::RemoveAttribute => act::Action::RemoveAttribute {
+                item: id()?,
+                attribute: self.form_attribute,
+            },
+            ActionKind::Style => act::Action::SetStyle {
+                item: id()?,
+                style: parse_u32_field(&self.form_extra, "STYLE")?,
+            },
+            ActionKind::StrangePart => act::Action::ApplyStrangePart {
+                part: tool()?,
+                item: id()?,
+            },
+            ActionKind::RemoveStrangePart => act::Action::RemoveStrangePart {
+                item: id()?,
+                score_type: parse_u32_field(&self.form_extra, "SCORE TYPE")?,
+            },
+            ActionKind::ResetStrangeScores => act::Action::ResetStrangeScores { item: id()? },
+            ActionKind::TransferStrangeCount => {
+                let pair = parse_list(&self.form_extra)?;
+                if pair.len() != 2 {
+                    return Err("EXTRA needs exactly two IDs: source, destination".into());
+                }
+                act::Action::StrangeCountTransfer {
+                    tool: tool()?,
+                    src: pair[0],
+                    dest: pair[1],
+                }
+            }
+            ActionKind::Xifier => act::Action::ApplyXifier {
+                xifier: tool()?,
+                item: id()?,
+            },
+            ActionKind::UpgradeCard => act::Action::ApplyUpgradeCard {
+                card: tool()?,
+                item: id()?,
+            },
+            ActionKind::RemoveUpgradeCard => act::Action::RemoveUpgradeCard {
+                item: id()?,
+                attribute_index: parse_u32_field(&self.form_extra, "ATTRIBUTE INDEX")?,
+            },
+            ActionKind::Autograph => act::Action::ApplyAutograph {
+                autograph: tool()?,
+                item: id()?,
+            },
+            ActionKind::WarPaint => act::Action::ConsumePaintKit {
+                source_id: tool()?,
+                target_defindex: parse_u32_field(&self.form_extra, "TARGET DEFINDEX")?,
+            },
+            ActionKind::Sort => act::Action::Sort {
+                sort_type: if self.form_extra.trim().is_empty() {
+                    0
+                } else {
+                    parse_u32_field(&self.form_extra, "SORT TYPE")?
+                },
+            },
+            ActionKind::Raw => {
+                if !self.raw_enabled {
+                    return Err("enable the EXPERT toggle before preparing a raw packet".into());
+                }
+                let msg_type = if let Some(hex) = self.raw_msg_type.trim().strip_prefix("0x") {
+                    u32::from_str_radix(hex, 16)
+                        .map_err(|_| "MSG ID hex is invalid".to_string())?
+                } else {
+                    parse_u32_field(&self.raw_msg_type, "MSG ID")?
+                };
+                act::Action::Raw {
+                    msg_type,
+                    protobuf: self.raw_protobuf,
+                    hex: self.raw_hex.trim().to_string(),
+                }
+            }
+        })
+    }
+
     fn settings_window(&mut self, ctx: &egui::Context, was_open: bool) {
         let mut open = self.show_settings;
         let before = self.settings.layout;
         let before_key = self.settings.web_api_key.clone();
         let before_zoom = (self.settings.zoom, self.settings.auto_zoom, self.settings.sharp_text);
+        let before_overflow = self.settings.overflow;
         let mut rect = None;
         let inner = egui::Window::new("SETTINGS")
             .open(&mut open)
@@ -2538,7 +3261,11 @@ impl App {
         self.show_settings = open;
         let zoom_changed =
             (self.settings.zoom, self.settings.auto_zoom, self.settings.sharp_text) != before_zoom;
-        if self.settings.layout != before || self.settings.web_api_key != before_key || zoom_changed {
+        if self.settings.layout != before
+            || self.settings.web_api_key != before_key
+            || self.settings.overflow != before_overflow
+            || zoom_changed
+        {
             if let Err(err) = crate::settings::save(&crate::settings::path(), &self.settings) {
                 eprintln!("[settings] save failed: {err}");
             }
@@ -2560,22 +3287,19 @@ impl App {
                 .filter(|i| self.filters.matches(i))
                 .map(|i| i.id)
                 .collect();
-            hits.sort_by_key(|id| {
-                plan.items
-                    .iter()
-                    .find(|i| i.id == *id)
-                    .map(|i| i.pos)
-                    .unwrap_or(u32::MAX)
-            });
+            // Build the lookup once: a linear scan inside the comparator made a full
+            // 4,000-item bag O(n² log n) every frame.
+            let positions: HashMap<u64, u32> =
+                plan.items.iter().map(|i| (i.id, i.pos)).collect();
+            hits.sort_by_key(|id| positions.get(id).copied().unwrap_or(u32::MAX));
         }
         // The strip always shows the real bag's pages; a page with no matches just dims,
         // the way TF2 greys out an empty page.
-        let pages = (plan.slots / PER_PAGE).max(plan.pages).max(1);
+        let pages = plan.slots.div_ceil(PER_PAGE).max(plan.pages).max(1);
+        self.page_plan = self.page_plan.clamp(1, pages);
+        self.page_live = self.page_live.clamp(1, pages);
         let page = if editable {
             self.page_plan
-        } else if filtering {
-            self.page_live = self.page_live.clamp(1, pages);
-            self.page_live
         } else {
             self.page_live
         };
@@ -3157,6 +3881,7 @@ mod dupe_filter_tests {
             name: "Scattergun".into(),
             weapon: String::new(),
             quality: 6, // Unique
+            level: 1,
             slot: "primary".into(),
             class: "scout".into(),
             kind: Kind::Weapon,
@@ -3243,6 +3968,7 @@ mod icon_pick_tests {
             name: name.to_string(),
             weapon: String::new(),
             quality: 6,
+            level: 1,
             slot: "".into(),
             class: "all-class".into(),
             kind: Kind::Tool,

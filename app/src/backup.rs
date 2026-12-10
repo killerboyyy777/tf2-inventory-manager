@@ -108,8 +108,16 @@ impl Backup {
 pub fn save(dir: &Path, inv: &Inventory) -> Result<PathBuf> {
     std::fs::create_dir_all(dir).ok();
     let backup = Backup::from_inventory(inv);
-    let name = format!("layout-{}.txt", backup.taken_unix);
-    let path = dir.join(name);
+    let mut name = format!("layout-{}.txt", backup.taken_unix);
+    let mut path = dir.join(&name);
+    // Two applies in the same second must not overwrite the earlier backup.
+    for suffix in 1..1000 {
+        if !path.exists() {
+            break;
+        }
+        name = format!("layout-{}-{suffix}.txt", backup.taken_unix);
+        path = dir.join(&name);
+    }
     std::fs::write(&path, backup.to_text())
         .with_context(|| format!("writing {}", path.display()))?;
     Ok(path)

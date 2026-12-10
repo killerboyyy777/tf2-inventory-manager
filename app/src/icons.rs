@@ -111,25 +111,39 @@ impl IconStore {
             let details = format!(
                 "https://api.steampowered.com/ISteamRemoteStorage/GetUGCFileDetails/v1/?key={key}&ugcid={id}&appid=440"
             );
-            let body = ureq::get(&details)
+            // Try every candidate id: a failed request or a bad first half must not
+            // prevent the second id (or a cached one) from being tried.
+            let body = match ureq::get(&details)
                 .header("User-Agent", "tf2-inventory-manager")
                 .call()
-                .ok()
-                .and_then(|mut r| r.body_mut().read_to_string().ok())?;
+                .and_then(|mut r| r.body_mut().read_to_string())
+            {
+                Ok(body) => body,
+                Err(_) => continue,
+            };
             // {"data":{"url":"https://cloud-.../ugc/..."},...}
-            let parsed: serde_json::Value = serde_json::from_str(&body).ok()?;
+            let parsed: serde_json::Value = match serde_json::from_str(&body) {
+                Ok(parsed) => parsed,
+                Err(_) => continue,
+            };
             let Some(url) = parsed["data"]["url"].as_str().map(|s| s.to_string()) else {
                 continue;
             };
             if !url.starts_with("http") {
                 continue;
             }
-            let bytes = ureq::get(&url)
+            let bytes = match ureq::get(&url)
                 .header("User-Agent", "tf2-inventory-manager")
                 .call()
-                .ok()
-                .and_then(|mut r| r.body_mut().read_to_vec().ok())?;
-            let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
+                .and_then(|mut r| r.body_mut().read_to_vec())
+            {
+                Ok(bytes) => bytes,
+                Err(_) => continue,
+            };
+            let img = match image::load_from_memory(&bytes) {
+                Ok(img) => img.to_rgba8(),
+                Err(_) => continue,
+            };
             let (w, h) = (img.width(), img.height());
             write_cache(&cache, w, h, img.as_raw());
             return Some((w, h, img.into_raw()));
@@ -143,7 +157,8 @@ impl IconStore {
             return got;
         }
         match fallback {
-            Some(alt) => self.load_one_url(alt, false),
+            // The fallback can be another scrap.tf render; reject its placeholder too.
+            Some(alt) => self.load_one_url(alt, true),
             None => None,
         }
     }
@@ -299,9 +314,17 @@ pub fn spawn_worker(
                 }
                 IconSource::Ugc { ids, api_key } => store.load_ugc(ids, api_key.as_deref()),
             };
-            if let Some((w, h, rgba)) = got {
-                if tx.send((req.key, w, h, rgba)).is_err() {
-                    return;
+            match got {
+                Some((w, h, rgba)) => {
+                    if tx.send((req.key, w, h, rgba)).is_err() {
+                        return;
+                    }
+                }
+                // A zero-sized reply releases the dedup claim so a later frame can retry.
+                None => {
+                    if tx.send((req.key, 0, 0, Vec::new())).is_err() {
+                        return;
+                    }
                 }
             }
         }
@@ -321,5 +344,9 @@ impl Requested {
             map.insert(key, ());
             true
         }
+    }
+
+    pub fn release(&self, key: u64) {
+        let _ = self.0.lock().unwrap().remove(&key);
     }
 }

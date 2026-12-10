@@ -7,6 +7,7 @@ description = "TF2 backpack sorter — GC client over the local Steam session"
 [dependencies]
 anyhow = "1"
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+hex = "0.4"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 libloading = "0.8"
 prost = "0.13"

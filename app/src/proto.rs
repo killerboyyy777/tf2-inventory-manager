@@ -167,3 +167,117 @@ pub struct CMsgUpdateItemSchema {
     #[prost(bytes = "vec", tag = "4")]
     pub signature: Vec<u8>,
 }
+
+// ---------------------------------------------------------------- item actions
+
+/// `CMsgUseItem` (base_gcmessages.proto): the generic consumable path. Stuffed
+/// Stockings and Backpack Expanders rely on field 1 alone. Field names keep the
+/// schema's double underscores so they are recognisable against the .proto.
+#[allow(non_snake_case)]
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct CMsgUseItem {
+    #[prost(uint64, optional, tag = "1")]
+    pub item_id: Option<u64>,
+    #[prost(fixed64, optional, tag = "2")]
+    pub target_steam_id: Option<u64>,
+    #[prost(uint32, repeated, tag = "3")]
+    pub gift__potential_targets: Vec<u32>,
+    #[prost(uint32, optional, tag = "4")]
+    pub duel__class_lock: Option<u32>,
+    #[prost(fixed64, optional, tag = "5")]
+    pub initiator_steam_id: Option<u64>,
+    #[prost(bool, optional, tag = "6")]
+    pub itempack__ack_immediately: Option<bool>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct CMsgCraftCollectionUpgrade {
+    #[prost(uint64, repeated, tag = "1")]
+    pub item_id: Vec<u64>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct CMsgApplyStrangePart {
+    #[prost(uint64, optional, tag = "1")]
+    pub strange_part_item_id: Option<u64>,
+    #[prost(uint64, optional, tag = "2")]
+    pub item_item_id: Option<u64>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct CMsgGCRemoveCustomizationAttributeSimple {
+    #[prost(uint64, optional, tag = "1")]
+    pub item_id: Option<u64>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct CMsgGCCollectItem {
+    #[prost(uint64, optional, tag = "1")]
+    pub collection_item_id: Option<u64>,
+    #[prost(uint64, optional, tag = "2")]
+    pub subject_item_id: Option<u64>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct CMsgApplyToolToItem {
+    #[prost(uint64, optional, tag = "1")]
+    pub tool_item_id: Option<u64>,
+    #[prost(uint64, optional, tag = "2")]
+    pub subject_item_id: Option<u64>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct CMsgGCRemoveStrangePart {
+    #[prost(uint64, optional, tag = "1")]
+    pub item_id: Option<u64>,
+    #[prost(uint32, optional, tag = "2")]
+    pub strange_part_score_type: Option<u32>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct CMsgResetStrangeScores {
+    #[prost(uint64, optional, tag = "1")]
+    pub item_id: Option<u64>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct CMsgApplyStrangeCountTransfer {
+    #[prost(uint64, optional, tag = "1")]
+    pub tool_item_id: Option<u64>,
+    #[prost(uint64, optional, tag = "2")]
+    pub item_src_item_id: Option<u64>,
+    #[prost(uint64, optional, tag = "3")]
+    pub item_dest_item_id: Option<u64>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct CMsgApplyUpgradeCard {
+    #[prost(uint64, optional, tag = "1")]
+    pub upgrade_card_item_id: Option<u64>,
+    #[prost(uint64, optional, tag = "2")]
+    pub subject_item_id: Option<u64>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct CMsgGCRemoveUpgradeCard {
+    #[prost(uint64, optional, tag = "1")]
+    pub item_id: Option<u64>,
+    #[prost(uint32, optional, tag = "2")]
+    pub attribute_index: Option<u32>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct CMsgApplyAutograph {
+    #[prost(uint64, optional, tag = "1")]
+    pub autograph_item_id: Option<u64>,
+    #[prost(uint64, optional, tag = "2")]
+    pub item_item_id: Option<u64>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct CMsgConsumePaintkit {
+    #[prost(fixed64, optional, tag = "1")]
+    pub source_id: Option<u64>,
+    #[prost(uint32, optional, tag = "2")]
+    pub target_defindex: Option<u32>,
+}

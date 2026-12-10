@@ -9,6 +9,14 @@ use crate::vdf::{self, Obj, Value};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
+
+/// Tests and the CLI can ask for the schema from several threads at once. Without a
+/// lock they all race to write the same tmp file and rename it, which used to leave a
+/// truncated items_game.txt behind and fail `demo_covers_every_quality_across_80_pages`.
+static SCHEMA_CACHE_LOCK: Mutex<()> = Mutex::new(());
+static TMP_SEQ: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Debug, Clone, Default)]
 pub struct ItemDef {
@@ -580,6 +588,11 @@ impl Schema {
 
     /// Load from disk, downloading once if absent.
     pub fn load_or_download(cache: &Path, url: &str) -> Result<Self> {
+        // One writer at a time: parallel tests (and two CLI calls sharing a cache folder)
+        // used to fight over the same .tmp file and install a truncated cache.
+        let _guard = SCHEMA_CACHE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(schema) = Self::read_cache(cache) {
             return Ok(schema);
         }
@@ -593,9 +606,10 @@ impl Schema {
         if let Some(dir) = cache.parent() {
             std::fs::create_dir_all(dir).ok();
         }
-        // Atomic: a kill mid-write used to leave a truncated items_game.txt behind, and
-        // every later launch failed to parse it until the cache folder was deleted by hand.
-        let tmp = cache.with_extension("txt.tmp");
+        // Atomic and unique per caller: a kill mid-write must not leave a truncated
+        // items_game.txt behind, and two processes must not share a temp path.
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = cache.with_extension(format!("txt.tmp.{}.{}", std::process::id(), seq));
         std::fs::write(&tmp, &body)
             .with_context(|| format!("writing {}", tmp.display()))?;
         std::fs::rename(&tmp, cache)
@@ -825,6 +839,15 @@ fn merge(into: &mut ItemDef, from: &ItemDef) {
     if into.capabilities.is_empty() {
         into.capabilities = from.capabilities.clone();
     }
+    // Static attributes are baked into every instance, including ones declared on a
+    // prefab ("never craftable", "always tradable", marketability, ...). Losing them
+    // here made the GUI report wrong tags for whole families of items.
+    for (key, value) in &from.static_attrs {
+        into.static_attrs.entry(*key).or_insert(*value);
+    }
+    if into.paintkit.is_none() {
+        into.paintkit = from.paintkit;
+    }
     for p in &from.prefabs {
         if !into.prefabs.contains(p) {
             into.prefabs.push(p.clone());
@@ -839,7 +862,11 @@ fn apply_fields(def: &mut ItemDef, raw: &Obj, attrs: &HashMap<String, u32>) {
     if let Some(v) = vdf::get_str(raw, "item_name") {
         def.item_name = v.to_string();
     }
-    def.propername = vdf::get_str(raw, "propername").map(|v| v == "1").unwrap_or(false);
+    // Only override when the definition actually has the key; otherwise an inherited
+    // value would be erased by `false`.
+    if let Some(v) = vdf::get_str(raw, "propername") {
+        def.propername = v == "1";
+    }
     if let Some(v) = vdf::get_str(raw, "item_description") {
         def.item_description = v.to_string();
     }

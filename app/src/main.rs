@@ -8,6 +8,7 @@
 //!
 //! Steam must be running and logged in; TF2 must be closed.
 
+mod actions;
 mod backup;
 mod community;
 mod editor;
@@ -27,6 +28,7 @@ mod ui;
 mod vdf;
 mod vpk;
 mod vtf;
+mod wire;
 
 use anyhow::{bail, Result};
 use inventory::Inventory;
@@ -80,6 +82,11 @@ pub fn dll_path() -> String {
 }
 
 fn open_session() -> Result<Session> {
+    // One GC session per account: a CLI command racing the GUI is the main cause of
+    // lost messages. Hold the same guard the window uses for the whole CLI process.
+    let guard = std::net::TcpListener::bind("127.0.0.1:45990")
+        .map_err(|_| anyhow::anyhow!("TF2 Sorter is already running (GUI or another command)"))?;
+    std::mem::forget(guard);
     let mut session = Session::open(&dll_path())?;
     session.load_backpack(Duration::from_secs(40))?;
     Ok(session)
@@ -574,6 +581,7 @@ fn demo_plan() -> Result<pipeline::Plan> {
             name: schema.display(d),
             weapon: String::new(),
             quality: QUAL_CYCLE[n as usize % QUAL_CYCLE.len()],
+            level: 1,
             slot: d.slot_label().to_string(),
             class: d.class_label(),
             kind,
@@ -587,7 +595,10 @@ fn demo_plan() -> Result<pipeline::Plan> {
             marketable: Some(n % 11 != 0),
             info: Vec::new(),
             icon: d.image_inventory.clone(),
-            icon_url: String::new(),
+            icon_url: pipeline::icon_urls()
+                .get(&d.defindex)
+                .cloned()
+                .unwrap_or_default(),
             icon_url_alt: String::new(),
             desc: schema.description(d),
             grade: schema.paint_grade(d.defindex).map(|g| g.to_string()),
@@ -801,7 +812,57 @@ fn hide_console_window_if_gui() {
 #[cfg(not(windows))]
 fn hide_console_window_if_gui() {}
 
+/// Shared path for CLI item actions: describe, dry-run by default, then send and verify.
+fn cmd_run_action(action: actions::Action, apply: bool) -> Result<()> {
+    let mut session = open_session()?;
+    let plan = pipeline::build(&mut session)?;
+    let names = actions::name_map(&plan);
+    println!("action: {}", action.describe(&names));
+    println!("warning: {}", action.consequence());
+    let (msg_type, packet) = wire::encode_action(&action)?;
+    println!(
+        "packet: msg 0x{msg_type:08X}, {} bytes: {}",
+        packet.len(),
+        hex::encode(&packet[..packet.len().min(64)])
+    );
+    if !apply {
+        println!("(dry run — pass --apply to send it to the GC)");
+        return Ok(());
+    }
+    let report = actions::execute(&mut session, &action, &plan)?;
+    println!("{}", report.format());
+    println!("verification: {}", report.evidence());
+    if !report.ok {
+        bail!("the GC did not confirm the action");
+    }
+    Ok(())
+}
+
+fn cmd_usable() -> Result<()> {
+    let mut session = open_session()?;
+    let plan = pipeline::build(&mut session)?;
+    for item in actions::usable_items(&plan) {
+        let hints: Vec<&str> = item.suggestions.iter().map(|s| s.label()).collect();
+        println!(
+            "{}  id={} def={}  [{}]",
+            item.name,
+            item.id,
+            item.defindex,
+            hints.join(", ")
+        );
+    }
+    Ok(())
+}
+
 fn main() {
+    // Every runtime path (cache/, backups/, settings, planned layout) is relative to
+    // the executable. Make that true even for shortcuts with a different "Start in"
+    // and for CLI commands launched from another directory.
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let _ = std::env::set_current_dir(dir);
+        }
+    }
     // only when the window is what was asked for - `status`, `backup`, ... keep their console
     let wants_gui = std::env::args().nth(1).map(|a| a == "gui").unwrap_or(true);
     if wants_gui {
@@ -947,7 +1008,41 @@ fn run() -> Result<()> {
                 .map(String::as_str);
             cmd_undo(source, apply)
         }
-        other => bail!("unknown command {other:?} (status|dump|move|swap|plan-demo|classify|sort|gcsort|def|backup|undo)"),
+        "usable" => cmd_usable(),
+        "use" | "expand" | "stocking" => {
+            let id: u64 = args
+                .get(1)
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| anyhow::anyhow!("usage: tf2-sorter use <item_id> [--apply]"))?;
+            cmd_run_action(
+                actions::Action::UseItem { item: id },
+                args.iter().any(|a| a == "--apply"),
+            )
+        }
+        "unbox" | "open" => {
+            let key: u64 = args
+                .get(1)
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| anyhow::anyhow!("usage: tf2-sorter unbox <key_id|0> <case_id> [--apply]"))?;
+            let item: u64 = args
+                .get(2)
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| anyhow::anyhow!("usage: tf2-sorter unbox <key_id|0> <case_id> [--apply]"))?;
+            cmd_run_action(
+                actions::Action::UnlockCrate { key, item },
+                args.iter().any(|a| a == "--apply"),
+            )
+        }
+        "act" => {
+            let json = args
+                .get(1)
+                .ok_or_else(|| anyhow::anyhow!("usage: tf2-sorter act '<Action JSON>' [--apply]"))?;
+            cmd_run_action(
+                serde_json::from_str(json)?,
+                args.iter().any(|a| a == "--apply"),
+            )
+        }
+        other => bail!("unknown command {other:?} (status|dump|move|swap|plan-demo|classify|sort|gcsort|def|backup|undo|usable|use|unbox|act)"),
     }
 }
 

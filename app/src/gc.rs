@@ -49,8 +49,10 @@ enum Backend {
     /// ISteamClient path: release the pipe on drop.
     Client {
         release_pipe: unsafe extern "C" fn(*mut c_void, i32) -> bool,
+        release_user: unsafe extern "C" fn(*mut c_void, i32, i32) -> bool,
         client: *mut c_void,
         pipe: i32,
+        user: i32,
     },
 }
 
@@ -81,9 +83,9 @@ fn steam_root_from(dll_path: &str) -> Option<PathBuf> {
 impl Bridge {
     /// Attach to the running Steam client, preferring the overlay-free path.
     pub fn attach(dll_path: &str, app_id: u32) -> Result<Self> {
-        std::fs::write("steam_appid.txt", app_id.to_string())
-            .context("writing steam_appid.txt")?;
-        // JIM sets this before loading steamclient; keep the same behaviour.
+        // JIM sets this before loading steamclient; keep the same behaviour. The
+        // steam_appid.txt file is only needed by the SteamAPI_Init fallback below, so
+        // do not require a writable working directory on the preferred client path.
         unsafe { std::env::set_var("SteamAppId", app_id.to_string()) };
 
         match unsafe { Self::attach_steamclient(dll_path) } {
@@ -92,7 +94,7 @@ impl Bridge {
                 eprintln!(
                     "[gc] ISteamClient path unavailable ({e:#}); falling back to SteamAPI (Steam overlay will attach)"
                 );
-                Self::attach_steamapi(dll_path)
+                Self::attach_steamapi(dll_path, app_id)
             }
         }
     }
@@ -150,14 +152,17 @@ impl Bridge {
         }
 
         // ISteamClient vtable: 0 CreateSteamPipe, 1 BReleaseSteamPipe, 2 ConnectToGlobalUser,
-        // 12 GetISteamGenericInterface.
+        // 4 ReleaseUser, 12 GetISteamGenericInterface. Do not claim a longer array
+        // from a vtable whose real length we do not know.
         let vtbl = *(client as *const *const usize);
-        let entries = std::slice::from_raw_parts(vtbl, 16);
+        let entries = std::slice::from_raw_parts(vtbl, 13);
         let create_pipe: unsafe extern "C" fn(*mut c_void) -> i32 = std::mem::transmute(entries[0]);
         let release_pipe: unsafe extern "C" fn(*mut c_void, i32) -> bool =
             std::mem::transmute(entries[1]);
         let connect_user: unsafe extern "C" fn(*mut c_void, i32) -> i32 =
             std::mem::transmute(entries[2]);
+        let release_user: unsafe extern "C" fn(*mut c_void, i32, i32) -> bool =
+            std::mem::transmute(entries[4]);
         let get_generic: unsafe extern "C" fn(*mut c_void, i32, i32, *const c_char) -> *mut c_void =
             std::mem::transmute(entries[12]);
 
@@ -172,30 +177,28 @@ impl Bridge {
         }
 
         let gc_version = CString::new("SteamGameCoordinator001")?;
-        let gc = get_generic(client, user, pipe, gc_version.as_ptr());
-        if gc.is_null() {
+        let generic = get_generic(client, user, pipe, gc_version.as_ptr());
+        if generic.is_null() || (*(generic as *const *const GcVtable)).is_null() {
+            release_user(client, pipe, user);
             release_pipe(client, pipe);
-            bail!("GetISteamGenericInterface returned null");
+            bail!("GetISteamGenericInterface returned a null GC interface or vtable");
         }
-
-        let gc_vtbl = *(gc as *const *const GcVtable);
-        if gc_vtbl.is_null() {
-            release_pipe(client, pipe);
-            bail!("GC interface has a null vtable");
-        }
-        let vtable = std::ptr::read(gc_vtbl);
+        let gc = generic;
+        let vtable = std::ptr::read(*(gc as *const *const GcVtable));
 
         Ok(Bridge {
             _lib: lib,
             run_callbacks: None,
             gc,
             vtable,
-            backend: Backend::Client { release_pipe, client, pipe },
+            backend: Backend::Client { release_pipe, release_user, client, pipe, user },
             transport: "ISteamClient",
         })
     }
 
-    fn attach_steamapi(dll_path: &str) -> Result<Self> {
+    fn attach_steamapi(dll_path: &str, app_id: u32) -> Result<Self> {
+        // Only the SteamAPI_Init path needs the appid file in the process folder.
+        let _ = std::fs::write("steam_appid.txt", app_id.to_string());
         unsafe {
             let lib = Library::new(dll_path).with_context(|| format!("loading {dll_path}"))?;
 
@@ -288,11 +291,13 @@ impl Bridge {
     pub fn poll(&self) -> Option<GcMessage> {
         let mut size: u32 = 0;
         let available = unsafe { (self.vtable.is_message_available)(self.gc, &mut size) };
-        if !available || size == 0 {
+        if !available {
             return None;
         }
+        // Always retrieve an available message, even an empty one. Returning early with
+        // size == 0 leaves it at the head of the FIFO and stalls every later message.
 
-        let mut buf = vec![0u8; size as usize];
+        let mut buf = vec![0u8; size.max(1) as usize];
         let mut type_id: u32 = 0;
         let mut read: u32 = 0;
         let res = unsafe {
@@ -305,7 +310,10 @@ impl Bridge {
             )
         };
         if res != 0 {
-            return None;
+            // A failed retrieve can leave the same message at the queue head. Report a
+            // consumable no-op so callers keep making progress and time out honestly.
+            eprintln!("[gc] RetrieveMessage failed with EGCResults {res}");
+            return Some(GcMessage { type_id: 0, protobuf: false, payload: Vec::new() });
         }
         buf.truncate(read as usize);
 
@@ -347,7 +355,8 @@ impl Drop for Bridge {
         unsafe {
             match self.backend {
                 Backend::Api(shutdown) => shutdown(),
-                Backend::Client { release_pipe, client, pipe } => {
+                Backend::Client { release_pipe, release_user, client, pipe, user } => {
+                    release_user(client, pipe, user);
                     release_pipe(client, pipe);
                 }
             }

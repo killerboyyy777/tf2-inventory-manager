@@ -23,6 +23,9 @@ pub struct Vpk {
 }
 
 fn cstr(data: &[u8], pos: usize) -> (String, usize) {
+    if pos >= data.len() {
+        return (String::new(), data.len());
+    }
     match data[pos..].iter().position(|b| *b == 0) {
         Some(len) => (
             String::from_utf8_lossy(&data[pos..pos + len]).into_owned(),

@@ -95,8 +95,20 @@ impl Names {
     fn save_cache(&self, steam_id: u64) {
         let _ = std::fs::create_dir_all("cache");
         let mut out = String::with_capacity(self.by_item.len() * 64);
+        let flag = |v: Option<bool>| match v {
+            Some(true) => "1",
+            Some(false) => "0",
+            None => "-",
+        };
         for (id, e) in &self.by_item {
-            out.push_str(&format!("{id}\t{}\t{}\t{}\n", e.name, e.kind, e.icon_url));
+            out.push_str(&format!(
+                "{id}\t{}\t{}\t{}\t{}\t{}\n",
+                e.name,
+                e.kind,
+                e.icon_url,
+                flag(e.tradable),
+                flag(e.marketable)
+            ));
         }
         let _ = std::fs::write(Self::cache_path(steam_id), out);
     }
@@ -106,7 +118,10 @@ impl Names {
             return Ok(cached);
         }
         let fresh = Self::fetch_network(steam_id, 2)?;
-        fresh.save_cache(steam_id);
+        // A private or failed inventory must not poison the cache for six hours.
+        if !fresh.by_item.is_empty() {
+            fresh.save_cache(steam_id);
+        }
         Ok(fresh)
     }
 

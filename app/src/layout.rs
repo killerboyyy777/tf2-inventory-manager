@@ -60,6 +60,7 @@ pub fn build(categories: &[CategoryInput], total_slots: u32) -> Result<LayoutPla
     }
     let mut cursor: u32 = 1; // next free slot, 1-based
     let mut placements = Vec::new();
+    let mut placed_items = std::collections::HashSet::new();
     let mut spans = Vec::new();
 
     for cat in categories {
@@ -99,12 +100,14 @@ pub fn build(categories: &[CategoryInput], total_slots: u32) -> Result<LayoutPla
                 );
             }
             placements.push(Placement { item: *item, slot });
+            placed_items.insert(*item);
             slot += 1;
         }
 
-        // separator or plain gap (never both)
+        // separator or plain gap (never both). A separator that is already a category
+        // member must not be placed twice - that would move the same item two slots.
         if let Some(sep) = cat.separator {
-            if slot <= total_slots {
+            if slot <= total_slots && placed_items.insert(sep) {
                 placements.push(Placement { item: sep, slot });
             }
             slot += 1;

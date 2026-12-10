@@ -84,7 +84,11 @@ impl Item {
         let attributes = p
             .attribute
             .iter()
-            .filter_map(|a| decode_attr_value(&a.value_bytes).map(|v| (a.def_index, v)))
+            .filter_map(|a| {
+                decode_attr_value(&a.value_bytes)
+                    .or(Some(a.value))
+                    .map(|v| (a.def_index, v))
+            })
             .collect();
         Item {
             position: token_to_position(p.inventory),
@@ -113,7 +117,7 @@ impl Item {
     }
 }
 
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct Inventory {
     pub steam_id: u64,
     pub slots: u32,
@@ -184,12 +188,14 @@ impl Inventory {
         }
         self.version = cache.version;
         self.items.clear();
+        let mut found_account = false;
         for group in &cache.objects {
             match group.type_id {
                 1 => {
                     for raw in &group.object_data {
                         match CSOEconItem::decode(raw.as_slice()) {
-                            Ok(p) => self.items.push(Item::from_proto(p)),
+                            Ok(p) if p.id != 0 => self.items.push(Item::from_proto(p)),
+                            Ok(_) => eprintln!("[gc] ignoring item with id 0 in cache"),
                             Err(e) => eprintln!("[gc] bad CSOEconItem: {e}"),
                         }
                     }
@@ -199,11 +205,16 @@ impl Inventory {
                         if let Ok(acc) = CSOEconGameAccountClient::decode(raw.as_slice()) {
                             self.slots = if acc.trial_account { 50 } else { 300 }
                                 + acc.additional_backpack_slots;
+                            found_account = true;
                         }
                     }
                 }
                 _ => {}
             }
+        }
+        if !found_account && self.slots == 0 {
+            eprintln!("[gc] cache has no account object; assuming a 300-slot backpack");
+            self.slots = 300;
         }
         Ok(())
     }
@@ -224,9 +235,13 @@ impl Inventory {
     pub fn apply_object(&mut self, type_id: i32, data: &[u8]) -> bool {
         match type_id {
             1 => match CSOEconItem::decode(data) {
-                Ok(p) => {
+                Ok(p) if p.id != 0 => {
                     self.add_or_replace(Item::from_proto(p));
                     true
+                }
+                Ok(_) => {
+                    eprintln!("[gc] ignoring SO update for item with id 0");
+                    false
                 }
                 Err(e) => {
                     eprintln!("[gc] bad CSOEconItem update: {e}");
