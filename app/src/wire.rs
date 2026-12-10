@@ -164,13 +164,15 @@ pub fn encode_action(action: &Action) -> Result<(u32, Vec<u8>)> {
             nametag,
             item,
             name,
-            description,
+            description: _,
         } => {
             // MsgGCNameItem_t: tool, subject, bool, then a NUL-terminated varchar.
+            // Valve's client never sets m_bDescription: the GC tells a Name Tag from a
+            // Description Tag by the tool's defindex. Sending true would be a deviation.
             let mut body = Vec::with_capacity(17 + name.len());
             body.extend_from_slice(&u64le(*nametag));
             body.extend_from_slice(&u64le(*item));
-            body.push(u8::from(*description));
+            body.push(0);
             body.extend_from_slice(name.as_bytes());
             body.push(0);
             legacy(EGC_NAME_ITEM, &body)

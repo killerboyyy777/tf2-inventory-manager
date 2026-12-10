@@ -455,7 +455,8 @@ enum Tab {
 #[derive(Clone, Copy)]
 enum PendingTool {
     Paint(u64),
-    WarPaint(u64),
+    /// Nametag or description tag item ID, plus whether it is a description tag.
+    Name(u64, bool),
 }
 
 /// Which action the custom form will build. Kept separate from `Action` so the form
@@ -471,6 +472,7 @@ enum ActionKind {
     Deliver,
     Unwrap,
     Name,
+    Describe,
     RemoveName,
     Paint,
     RemoveAttribute,
@@ -499,6 +501,7 @@ impl ActionKind {
         Self::Deliver,
         Self::Unwrap,
         Self::Name,
+        Self::Describe,
         Self::RemoveName,
         Self::Paint,
         Self::RemoveAttribute,
@@ -527,6 +530,7 @@ impl ActionKind {
             Self::Deliver => "DELIVER GIFT (gift + Steam ID)",
             Self::Unwrap => "UNWRAP GIFT",
             Self::Name => "NAME ITEM (nametag + name)",
+            Self::Describe => "DESCRIBE ITEM (description tag + text)",
             Self::RemoveName => "REMOVE ITEM NAME",
             Self::Paint => "PAINT ITEM (paint can + item)",
             Self::RemoveAttribute => "REMOVE ATTRIBUTE",
@@ -3096,17 +3100,28 @@ impl App {
                 self.form_error = "set the recipient Steam ID in EXTRA, then PREPARE".into();
             }
             act::Suggestion::Name => {
-                self.form_action = ActionKind::Name;
-                self.form_tool = item.id.to_string();
-                self.form_error = "set the ITEM ID and NAME, then PREPARE".into();
+                self.pending_tool = Some(PendingTool::Name(item.id, false));
+                self.message = format!("Name tag armed: click the item to name with {}", item.name);
+            }
+            act::Suggestion::Description => {
+                self.pending_tool = Some(PendingTool::Name(item.id, true));
+                self.message = format!(
+                    "Description tag armed: click the item to describe with {}",
+                    item.name
+                );
             }
             act::Suggestion::Paint => {
                 self.pending_tool = Some(PendingTool::Paint(item.id));
                 self.message = format!("Paint can armed: click the item to paint with {}", item.name);
             }
             act::Suggestion::WarPaint => {
-                self.pending_tool = Some(PendingTool::WarPaint(item.id));
-                self.message = format!("War paint armed: click the weapon to apply {}", item.name);
+                // War paints are transformed into a weapon of a chosen definition; they
+                // are not applied to a specific item in the backpack.
+                self.form_action = ActionKind::WarPaint;
+                self.form_tool = item.id.to_string();
+                self.form_error =
+                    "enter the weapon DEFINDEX to transform into, then PREPARE".into();
+                self.show_actions = true;
             }
             act::Suggestion::StrangePart => {
                 self.form_action = ActionKind::StrangePart;
@@ -3200,6 +3215,18 @@ impl App {
                     item: id()?,
                     name: name.to_string(),
                     description: false,
+                }
+            }
+            ActionKind::Describe => {
+                let text = self.form_name.trim();
+                if text.is_empty() || text.contains('\0') {
+                    return Err("DESCRIPTION must be non-empty and contain no NUL bytes".into());
+                }
+                act::Action::NameItem {
+                    nametag: tool()?,
+                    item: id()?,
+                    name: text.to_string(),
+                    description: true,
                 }
             }
             ActionKind::RemoveName => act::Action::RemoveName { item: id()? },
@@ -3664,44 +3691,44 @@ impl App {
                         }
                     }
 
-                    // Two-step painting: a paint can or war paint was armed from the
-                    // right-click menu, so this click chooses its target instead of
-                    // changing the selection.
+                    // Two-step tool use: a paint can or tag was armed from the right-click
+                    // menu, so this click chooses its target instead of changing selection.
                     let mut tool_consumed = false;
                     if resp.clicked() && !hidden_by_dupe_filter {
                         if let (Some(tool), Some(target)) = (self.pending_tool, item) {
                             let valid = match tool {
                                 PendingTool::Paint(_) => target.paintable,
-                                PendingTool::WarPaint(_) => {
-                                    target.kind == Kind::Weapon && target.paintkit.is_none()
-                                }
+                                PendingTool::Name(_, _) => true,
                             };
                             if valid {
-                                self.pending_action = Some(match tool {
-                                    PendingTool::Paint(paint) => act::Action::Paint {
-                                        paint,
-                                        item: target.id,
-                                        pattern: 0,
-                                    },
-                                    PendingTool::WarPaint(source_id) => {
-                                        act::Action::ConsumePaintKit {
-                                            source_id,
-                                            target_defindex: target.defindex,
-                                        }
+                                match tool {
+                                    PendingTool::Paint(paint) => {
+                                        self.pending_action = Some(act::Action::Paint {
+                                            paint,
+                                            item: target.id,
+                                            pattern: 0,
+                                        });
                                     }
-                                });
+                                    PendingTool::Name(tag, description) => {
+                                        // Pre-fill the form; the name/description text still
+                                        // has to be typed before the action can be prepared.
+                                        self.form_action = if description {
+                                            ActionKind::Describe
+                                        } else {
+                                            ActionKind::Name
+                                        };
+                                        self.form_tool = tag.to_string();
+                                        self.form_item = target.id.to_string();
+                                        self.form_error =
+                                            "type the name/description in the NAME field, then PREPARE".into();
+                                    }
+                                }
                                 self.pending_tool = None;
                                 self.show_actions = true;
                                 tool_consumed = true;
                             } else {
-                                self.message = match tool {
-                                    PendingTool::Paint(_) => {
-                                        "That item is not paintable (no capabilities.paintable)".into()
-                                    }
-                                    PendingTool::WarPaint(_) => {
-                                        "War paint needs an undecorated weapon".into()
-                                    }
-                                };
+                                self.message =
+                                    "That item is not paintable (no capabilities.paintable)".into();
                             }
                         }
                     }
@@ -3803,24 +3830,69 @@ impl App {
                                     });
                                 }
                             }
-                            if it.kind == Kind::Weapon && it.paintkit.is_none() {
-                                let kits: Vec<(String, u64)> = plan
+                            // The game's rename / describe menus hang off the TARGET item
+                            // and use the first owned tag, not a specific tool instance.
+                            for (suggestion, label) in [
+                                (act::Suggestion::Name, "NAME WITH"),
+                                (act::Suggestion::Description, "DESCRIBE WITH"),
+                            ] {
+                                let tags: Vec<(String, u64)> = plan
                                     .items
                                     .iter()
                                     .filter(|p| {
-                                        act::suggestions_for_item(p)
-                                            .contains(&act::Suggestion::WarPaint)
+                                        act::suggestions_for_item(p).contains(&suggestion)
                                     })
                                     .map(|p| (p.name.clone(), p.id))
                                     .collect();
-                                if !kits.is_empty() {
-                                    ui.menu_button("APPLY WAR PAINT", |ui| {
-                                        for (name, source_id) in &kits {
+                                if tags.is_empty() {
+                                    continue;
+                                }
+                                ui.menu_button(label, |ui| {
+                                    for (name, tag) in &tags {
+                                        if ui.button(name).clicked() {
+                                            self.form_action = if suggestion
+                                                == act::Suggestion::Description
+                                            {
+                                                ActionKind::Describe
+                                            } else {
+                                                ActionKind::Name
+                                            };
+                                            self.form_tool = tag.to_string();
+                                            self.form_item = it.id.to_string();
+                                            self.form_error =
+                                                "type the text in the NAME field, then PREPARE".into();
+                                            self.show_actions = true;
+                                        }
+                                    }
+                                });
+                            }
+                            // War paints are consumed and transformed into a NEW decorated
+                            // weapon of a chosen definition; they are never applied to the
+                            // item under the cursor.
+                            if act::suggestions_for_item(it)
+                                .contains(&act::Suggestion::WarPaint)
+                            {
+                                let mut defs: Vec<(String, u32)> = plan
+                                    .items
+                                    .iter()
+                                    .filter(|p| {
+                                        p.kind == Kind::Weapon
+                                            && p.paintkit.is_none()
+                                            && p.defindex != 0
+                                    })
+                                    .map(|p| (p.name.clone(), p.defindex))
+                                    .collect();
+                                defs.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+                                defs.dedup_by(|a, b| a.1 == b.1);
+                                defs.sort_by(|a, b| a.0.cmp(&b.0));
+                                if !defs.is_empty() {
+                                    ui.menu_button("TRANSFORM INTO", |ui| {
+                                        for (name, defindex) in &defs {
                                             if ui.button(name).clicked() {
                                                 self.pending_action =
                                                     Some(act::Action::ConsumePaintKit {
-                                                        source_id: *source_id,
-                                                        target_defindex: it.defindex,
+                                                        source_id: it.id,
+                                                        target_defindex: *defindex,
                                                     });
                                                 self.show_actions = true;
                                             }

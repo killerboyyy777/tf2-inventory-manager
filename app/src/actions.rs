@@ -231,7 +231,7 @@ impl Action {
             Self::ApplyUpgradeCard { .. } => "Consumes the upgrade card and applies it to the item.",
             Self::RemoveUpgradeCard { .. } => "Removes the upgrade card's effect from the item.",
             Self::ApplyAutograph { .. } => "Consumes the autograph and applies it to the item.",
-            Self::ConsumePaintKit { .. } => "Consumes the war paint and applies its pattern to the target weapon definition.",
+            Self::ConsumePaintKit { .. } => "Transforms the war paint into a new Decorated Weapon of the chosen definition. The war paint is consumed; no existing weapon is changed.",
             Self::Sort { .. } => "Asks the GC to sort the backpack. Does not consume items.",
             Self::Raw { .. } => "Sends an arbitrary GC packet. No validation, no safety checks, no undo.",
         }
@@ -320,7 +320,7 @@ impl Action {
                 source_id,
                 target_defindex,
             } => format!(
-                "Apply war paint {} to weapon def {target_defindex}",
+                "Transform war paint {} into a weapon (def {target_defindex})",
                 name(*source_id)
             ),
             Self::Sort { sort_type } => format!("Sort backpack (type {sort_type})"),
@@ -358,6 +358,7 @@ pub enum Suggestion {
     UnwrapGift,
     DeliverGift,
     Name,
+    Description,
     Paint,
     WarPaint,
     StrangePart,
@@ -374,6 +375,7 @@ impl Suggestion {
             Self::UnwrapGift => "UNWRAP",
             Self::DeliverGift => "GIFT",
             Self::Name => "NAME",
+            Self::Description => "DESCRIBE",
             Self::Paint => "PAINT",
             Self::WarPaint => "APPLY TO WEAPON",
             Self::StrangePart => "PART",
@@ -409,7 +411,9 @@ pub fn suggestions_for_item(it: &ItemView) -> Vec<Suggestion> {
             s.push(Suggestion::UnwrapGift);
             s.push(Suggestion::DeliverGift);
         }
-        if n.contains("name tag") {
+        if n.contains("description tag") {
+            s.push(Suggestion::Description);
+        } else if n.contains("name tag") {
             s.push(Suggestion::Name);
         }
         if n.contains("strange part") {

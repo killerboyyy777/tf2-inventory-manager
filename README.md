@@ -93,10 +93,14 @@ result is checked against a fresh backpack refresh and shown as a before/after d
   token (10). **AUTO REFINED** converts as many craftable weapons as possible through all
   three metal tiers, tier by tier with a refresh and verification after each.
 - **Painting.** Right-click a paintable item for a **PAINT WITH** submenu, or right-click a
-  paint can / war paint and then click the target. Paint cans send the legacy 16-byte
-  `MsgGCPaintItem_t` and only target items whose schema has `capabilities.paintable`. War
-  paints send `CMsgConsumePaintkit` with the war paint's item ID and the target weapon's
-  defindex; the GC creates a new Decorated Weapon, which the refresh diff verifies.
+  paint can and then click the target. Paint cans send the legacy 16-byte `MsgGCPaintItem_t`
+  and only target items whose schema has `capabilities.paintable`. War paints are *transformed*,
+  not applied: right-click one for **TRANSFORM INTO** and pick a weapon definition. The GC
+  consumes the war paint and creates a new Decorated Weapon, which the refresh diff verifies.
+- **Tags.** Right-click an item for **NAME WITH** / **DESCRIBE WITH** using your Name Tags
+  (def 5020) and Description Tags (def 5044), or right-click the tag and then the target.
+  The wire message always sends `m_bDescription = false`, exactly like the game client; the
+  GC identifies the tag type from the tool's defindex.
 - **Craft** (wildcard recipe `-2` by default), **trade-up**, **delete**, **gift wrap**,
   **deliver gift**, **unwrap gift**, **name item** (consumes a name tag), **remove name**,
   **paint**, **remove attribute**, **set style**, **apply strange part**, **apply
